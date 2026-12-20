@@ -39,6 +39,18 @@ The graph autosaves to `.soundloop.json` inside the folder you opened; baked aud
   *Play from here*) to move its front to that position, or start one there.
 - **Delete** removes the selected node or line.
 
+## Wait nodes
+
+A front arriving at a wait node is held there, silently, before it moves on. Pause freezes
+the countdown and ■ on the node removes the waiting front.
+
+- **Wait** – a fixed number of seconds.
+- **Random wait** – a random time between two values.
+- **Script wait** – your JavaScript returns the seconds to wait: a stateless *function*
+  `(sources, destinations) => seconds`, or a stateful *class* with `next()`, built once
+  per Reset exactly like the Script branch node. If the code fails or returns something
+  that isn't a non-negative number, there is no wait and the error is shown on the node.
+
 ## Branch nodes
 
 - **Counter** – takes branch 2 until its count is used up, then branch 1. Refills on Reset.

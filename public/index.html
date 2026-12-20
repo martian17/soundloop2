@@ -34,6 +34,12 @@
         <li draggable="true" data-type="prob" class="prob"><span class="ico">%</span><span class="name">Random</span><span class="dur">weighted</span></li>
         <li draggable="true" data-type="script" class="script"><span class="ico">ƒ</span><span class="name">Script</span><span class="dur">custom JS</span></li>
       </ul>
+      <h2>Wait nodes</h2>
+      <ul>
+        <li draggable="true" data-type="wait" class="wait"><span class="ico">⏱</span><span class="name">Wait</span><span class="dur">fixed time</span></li>
+        <li draggable="true" data-type="waitrand" class="wait"><span class="ico">≈</span><span class="name">Random wait</span><span class="dur">time range</span></li>
+        <li draggable="true" data-type="waitscript" class="wait"><span class="ico">ƒ</span><span class="name">Script wait</span><span class="dur">custom JS</span></li>
+      </ul>
     </section>
   </aside>
 
@@ -87,7 +93,7 @@
 
     <section id="d-script" hidden>
       <div class="bar">
-        <strong>Custom branch</strong>
+        <strong id="s-title">Custom branch</strong>
         <div class="seg">
           <button data-mode="function" title="Stateless: called every time">Function</button>
           <button data-mode="class" title="Stateful: built once when playback starts, rebuilt after Reset">Class</button>

@@ -1,4 +1,4 @@
-import { createEngine, compileScript, nodeName, volumeOf } from './engine.js';
+import { createEngine, compileScript, nodeName, volumeOf, isScripted, isWait } from './engine.js';
 
 // ---------------------------------------------------------------- helpers
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -58,11 +58,34 @@ class Branch {
 }
 `;
 
+const DEFAULT_WAIT_FN = `// Stateless: called every time playback reaches this node.
+// Return how many seconds to wait before playback continues.
+//   sources      nodes wired into the input: { id, type, name, active }
+//   destinations what follows:                [{ index, targets }]
+function (sources, destinations) {
+  return 0.5 + Math.random();
+}
+`;
+const DEFAULT_WAIT_CLS = `// Stateful: built once when playback first starts, rebuilt after Reset.
+// next() returns how many seconds to wait before playback continues.
+class Wait {
+  constructor(sources, destinations) {
+    this.calls = 0;
+  }
+  next(sources, destinations) {
+    return 0.25 * (1 + (this.calls++ % 4)); // 0.25, 0.5, 0.75, 1, 0.25, …
+  }
+}
+`;
+
 const make = {
   audio: (asset) => ({ type: 'audio', asset, start: 0, end: null }),
   counter: () => ({ type: 'counter', count: 3 }),
   prob: () => ({ type: 'prob', branches: [{ id: uid(), weight: 1 }, { id: uid(), weight: 1 }] }),
   script: () => ({ type: 'script', mode: 'function', fn: DEFAULT_FN, cls: DEFAULT_CLS, outs: [uid(), uid()] }),
+  wait: () => ({ type: 'wait', seconds: 1 }),
+  waitrand: () => ({ type: 'waitrand', min: 0.5, max: 2 }),
+  waitscript: () => ({ type: 'waitscript', mode: 'function', fn: DEFAULT_WAIT_FN, cls: DEFAULT_WAIT_CLS }),
 };
 
 // `baked` maps node id -> { file, sig } for nodes that were baked out to an audio file.
@@ -91,6 +114,9 @@ const edgesEl = $('#edges');
 const nodesEl = $('#nodes');
 const nodeEls = new Map();
 
+/** Nodes a front stays on for a while (audio plays, waits count down); branch nodes pass it on at once. */
+const holdsFronts = (n) => n.type === 'audio' || isWait(n);
+const seconds = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
 const nodeById = (id) => graph.nodes.find((n) => n.id === id);
 const selNode = () => (selected?.kind === 'node' ? nodeById(selected.id) : null);
 
@@ -196,12 +222,13 @@ function sanitize(p) {
         .filter((b) => b && typeof b.id === 'string')
         .map((b) => ({ id: b.id, weight: Number(b.weight) || 0 }));
     }
-    if (n.type === 'script') {
-      n.outs = (Array.isArray(raw.outs) ? raw.outs : []).filter((o) => typeof o === 'string');
+    if (n.type === 'script') n.outs = (Array.isArray(raw.outs) ? raw.outs : []).filter((o) => typeof o === 'string');
+    if (isScripted(n)) {
       n.mode = raw.mode === 'class' ? 'class' : 'function';
       n.fn = String(n.fn ?? '');
       n.cls = String(n.cls ?? '');
     }
+    for (const field of { wait: ['seconds'], waitrand: ['min', 'max'] }[n.type] ?? []) n[field] = seconds(n[field]);
     if (n.type === 'audio') {
       n.start = Math.max(0, Number(raw.start) || 0);
       n.end = Number.isFinite(raw.end) ? raw.end : null;
@@ -378,7 +405,7 @@ function staticError(n) {
     if (a.state === 'error') return `Could not decode: ${a.error}`;
     return null;
   }
-  if (n.type !== 'script') return null;
+  if (!isScripted(n)) return null;
   const code = n.mode === 'class' ? n.cls : n.fn;
   const key = `${n.mode}\n${code}`;
   if (!compileCache.has(key)) {
@@ -390,7 +417,7 @@ function staticError(n) {
 
 // ---------------------------------------------------------------- graph rendering
 function titleOf(n) {
-  if (n.type === 'script') return `Script · ${n.mode}`;
+  if (isScripted(n)) return `${nodeName(n)} · ${n.mode}`;
   return nodeName(n);
 }
 
@@ -405,7 +432,7 @@ function buildNode(n) {
     h('div', { class: 'head' },
       h('button', { class: 'play', title: 'Play from this node', text: '▶' }),
       h('span', { class: 'title', text: titleOf(n), title: n.type === 'audio' ? n.asset : null }),
-      n.type === 'audio' ? h('button', { class: 'stop', title: 'Remove the playing front on this node', text: '■', hidden: true }) : null,
+      holdsFronts(n) ? h('button', { class: 'stop', title: 'Remove the playing front on this node', text: '■', hidden: true }) : null,
       h('button', { class: 'del', title: 'Remove node', text: '×' })),
     body,
   );
@@ -443,6 +470,16 @@ function buildNode(n) {
       port(p),
     )));
     body.append(h('button', { class: 'add', title: 'Add output', text: '+' }));
+  } else if (isWait(n)) {
+    const field = (label, key, title) => row(
+      h('span', { class: 'label lead', text: label }),
+      h('input', { class: 'num secs', type: 'number', min: '0', step: 'any', value: String(n[key]), 'data-field': key, title }),
+      h('span', { class: 'label', text: 's' }));
+    if (n.type === 'wait') body.append(field('wait', 'seconds', 'Seconds to wait before playback continues'));
+    else if (n.type === 'waitrand') body.append(field('at least', 'min', 'Shortest wait, in seconds'), field('at most', 'max', 'Longest wait, in seconds'));
+    else body.append(row(h('span', { class: 'label lead', text: 'code returns seconds' })));
+    body.append(h('div', { class: 'waitbar' }, h('div', { class: 'progress' })));
+    el.append(port('out'));
   }
   el.append(h('div', { class: 'errline', hidden: true }));
   return el;
@@ -776,6 +813,7 @@ nodesEl.addEventListener('input', (e) => {
   if (!n) return;
   const v = Number(e.target.value);
   if (e.target.classList.contains('count')) n.count = Number.isFinite(v) ? Math.max(0, Math.floor(v)) : 0;
+  else if (e.target.classList.contains('secs')) n[e.target.dataset.field] = seconds(v);
   else if (e.target.classList.contains('weight')) {
     const b = n.branches.find((x) => x.id === e.target.dataset.branch);
     if (b) b.weight = Number.isFinite(v) && v > 0 ? v : 0;
@@ -919,13 +957,15 @@ $('#reset').addEventListener('click', () => {
 // ---------------------------------------------------------------- bottom panel
 const NOTES = {
   edge: 'Connection selected. Press Delete (or double-click the line) to remove it.',
+  wait: 'Wait. Holds playback for the set number of seconds, then continues along its outgoing lines. Pause freezes the countdown; ■ on the node removes a front that is waiting in it.',
+  waitrand: 'Random wait. Each time playback arrives it waits a random time between the two values (picked evenly), then continues.',
   counter: 'Counter branch. Each time playback arrives it takes branch 2 and uses up one count; once the counter has run out it takes branch 1 instead. Typical use: wire branch 2 back to the start of a section to repeat it N times, and branch 1 onward. The counter refills when you press Reset.',
   prob: 'Random branch. Each time playback arrives one branch is picked at random, in proportion to its weight (the percentages show the resulting odds). Use + to add a branch and × to remove one. If every weight is 0 the branches are treated as equal.',
 };
 
 function renderDetail() {
   const n = selNode();
-  const mode = n?.type === 'audio' ? 'wave' : n?.type === 'script' ? 'script' : 'text';
+  const mode = n?.type === 'audio' ? 'wave' : isScripted(n) ? 'script' : 'text';
   $('#d-text').hidden = mode !== 'text';
   $('#d-wave').hidden = mode !== 'wave';
   $('#d-script').hidden = mode !== 'script';
@@ -948,9 +988,11 @@ function renderDetail() {
   } else {
     $('#s-code').value = n.mode === 'class' ? n.cls : n.fn;
     for (const b of document.querySelectorAll('#d-script .seg button')) b.classList.toggle('on', b.dataset.mode === n.mode);
+    const returns = n.type === 'waitscript' ? 'seconds to wait' : 'output number';
+    $('#s-title').textContent = n.type === 'waitscript' ? 'Custom wait' : 'Custom branch';
     $('#s-hint').textContent = n.mode === 'class'
-      ? 'stateful · constructed when playback first starts, again after Reset · next(sources, destinations) → output number'
-      : 'stateless · (sources, destinations) → output number';
+      ? `stateful · constructed when playback first starts, again after Reset · next(sources, destinations) → ${returns}`
+      : `stateless · (sources, destinations) → ${returns}`;
   }
 }
 
@@ -1580,7 +1622,7 @@ function toggleAudition() {
   const code = $('#s-code');
   code.addEventListener('input', () => {
     const n = selNode();
-    if (n?.type !== 'script') return;
+    if (!isScripted(n)) return;
     n[n.mode === 'class' ? 'cls' : 'fn'] = code.value;
     engine.clearError(n.id);
     scheduleSave();
@@ -1595,7 +1637,7 @@ function toggleAudition() {
   $('#d-script .seg').addEventListener('click', (e) => {
     const n = selNode();
     const mode = e.target.closest('button')?.dataset.mode;
-    if (n?.type !== 'script' || !mode || mode === n.mode) return;
+    if (!isScripted(n) || !mode || mode === n.mode) return;
     n.mode = mode;
     engine.clearError(n.id);
     commit();
@@ -1616,7 +1658,7 @@ function updateLive() {
     const info = engine.info(n);
     let playing = false;
 
-    if (n.type === 'audio') {
+    if (holdsFronts(n)) {
       let cur = null, count = 0;
       for (const v of voices) {
         if (v.node !== n.id || v.t0 > now || now >= v.t1) continue;
@@ -1625,7 +1667,7 @@ function updateLive() {
       }
       playing = !!cur;
       if (cur) {
-        const frac = (cur.offset + now - cur.t0 - n.start) / (n.end - n.start);
+        const frac = cur.silent ? (now - cur.t0) / (cur.t1 - cur.t0) : (cur.offset + now - cur.t0 - n.start) / (n.end - n.start);
         el.querySelector('.progress').style.width = `${clamp(frac, 0, 1) * 100}%`;
       }
       const stop = el.querySelector('.stop');
@@ -1669,7 +1711,7 @@ function updateLive() {
   $('#redo').disabled = !history.redo.length;
 
   const n = selNode();
-  if (n?.type === 'script') {
+  if (isScripted(n)) {
     const info = engine.info(n);
     const err = staticError(n) ?? info.error;
     const el = $('#s-status');

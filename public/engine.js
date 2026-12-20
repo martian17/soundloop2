@@ -29,13 +29,14 @@ export function portsOf(node) {
     case 'counter': return ['first', 'second'];
     case 'prob': return node.branches.map((b) => b.id);
     case 'script': return node.outs.slice();
+    case 'wait': case 'waitrand': case 'waitscript': return ['out'];
     default: return [];
   }
 }
 
 export function nodeName(node) {
   if (node.type === 'audio') return String(node.asset).split('/').pop();
-  return { counter: 'Counter', prob: 'Random', script: 'Script' }[node.type] ?? node.type;
+  return { counter: 'Counter', prob: 'Random', script: 'Script', wait: 'Wait', waitrand: 'Random wait', waitscript: 'Script wait' }[node.type] ?? node.type;
 }
 
 /**
@@ -43,6 +44,11 @@ export function nodeName(node) {
  * Accepts a function/class expression or declaration; in function mode a bare
  * function body ("return 0") is accepted too.
  */
+/** Nodes whose behaviour is custom JavaScript (a function or a class). */
+export const isScripted = (node) => node?.type === 'script' || node?.type === 'waitscript';
+/** Nodes that hold playback for a while without sound. */
+export const isWait = (node) => node?.type === 'wait' || node?.type === 'waitrand' || node?.type === 'waitscript';
+
 export function compileScript(code, mode) {
   const src = String(code ?? '').replace(/[\s;]+$/, '');
   if (!src.trim()) return { error: 'No code' };
@@ -63,7 +69,9 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
   let paused = false;
   let pausedAt = 0;          // audio-clock time at which playback was frozen
   let events = [];           // { time, node, from, hops, parent, at } — only lives within one tick
+  // A front waiting in a wait node is a voice too, just a silent one ({ silent: true }, no buffer).
   const voices = new Set();  // { node, t0, t1, dur, offset, buffer, vol, src, gain, continued, parent }
+  const FAILED = Symbol('script could not run'); // its error is already on the node
   let flashes = [];          // { node, port, time } — branch decisions, for the UI
   const rt = new Map();      // node id -> runtime state
   let timer = null;
@@ -104,7 +112,7 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
   /** (Re)create the audio source of a voice so it sounds from wherever the clock is now. */
   function arm(v) {
     disarm(v);
-    if (paused) return;
+    if (paused || v.silent) return;
     const ctx = getCtx();
     const t = ctx.currentTime;
     if (v.t1 - Math.max(t, v.t0) <= 0) return;
@@ -149,38 +157,47 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
     r.instance = null;
     r.code = node.cls;
     const c = compileScript(node.cls, 'class');
-    if (c.error) return fail(node.id, `${c.error} → using output 0`);
+    if (c.error) return fail(node.id, `${c.error} → ${fallback(node)}`);
     try {
       const { sources, destinations } = io(node, null);
       r.instance = new c.value(sources, destinations);
-    } catch (e) { fail(node.id, `constructor failed: ${errText(e)} → using output 0`); }
+    } catch (e) { fail(node.id, `constructor failed: ${errText(e)} → ${fallback(node)}`); }
   }
 
-  /** Runs a script node; always returns a valid output index (0 on any failure). */
-  function runScript(node, fromId) {
-    const n = node.outs.length;
+  /** What a scripted node does when its code fails. */
+  const fallback = (node) => (node.type === 'waitscript' ? 'no wait' : 'took output 0');
+  const isNumeric = (v) => {
+    const t = typeof v;
+    return t === 'number' || t === 'bigint' || t === 'boolean' || (t === 'string' && v.trim() !== '');
+  };
+
+  /** Call a scripted node's function, or its class instance's next(). Returns FAILED after flagging the node. */
+  function invoke(node, fromId) {
     const r = R(node.id);
-    let result;
     try {
       const { sources, destinations } = io(node, fromId);
       if (node.mode === 'class') {
         if (!r.built) instantiate(node);
-        if (!r.instance) return 0; // construction error is already on the node
+        if (!r.instance) return FAILED; // construction error is already on the node
         const method = ['next', 'pick', 'choose', 'call'].map((k) => r.instance[k]).find((f) => typeof f === 'function');
         if (!method) throw new Error('class needs a next(sources, destinations) method');
-        result = method.call(r.instance, sources, destinations);
-      } else {
-        if (r.fnCode !== node.fn) { r.fnCode = node.fn; r.fn = compileScript(node.fn, 'function'); }
-        if (r.fn.error) throw new Error(r.fn.error);
-        result = r.fn.value(sources, destinations);
+        return method.call(r.instance, sources, destinations);
       }
+      if (r.fnCode !== node.fn) { r.fnCode = node.fn; r.fn = compileScript(node.fn, 'function'); }
+      if (r.fn.error) throw new Error(r.fn.error);
+      return r.fn.value(sources, destinations);
     } catch (e) {
-      fail(node.id, `${errText(e)} → took output 0`);
-      return 0;
+      fail(node.id, `${errText(e)} → ${fallback(node)}`);
+      return FAILED;
     }
-    const t = typeof result;
-    const numeric = t === 'number' || t === 'bigint' || t === 'boolean' || (t === 'string' && result.trim() !== '');
-    const i = numeric ? Math.floor(Number(result)) : NaN;
+  }
+
+  /** Runs a script branch node; always returns a valid output index (0 on any failure). */
+  function runScript(node, fromId) {
+    const n = node.outs.length;
+    const result = invoke(node, fromId);
+    if (result === FAILED) return 0;
+    const i = isNumeric(result) ? Math.floor(Number(result)) : NaN;
     if (!Number.isInteger(i)) {
       fail(node.id, `returned ${show(result)}, expected an output number → took output 0`);
       return 0;
@@ -190,6 +207,24 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
       return 0;
     }
     return i;
+  }
+
+  /** How long a wait node holds playback, in seconds (0 on any failure). */
+  function waitSeconds(node, fromId) {
+    const num = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
+    if (node.type === 'wait') return num(node.seconds);
+    if (node.type === 'waitrand') {
+      const a = num(node.min), b = num(node.max);
+      return Math.min(a, b) + Math.random() * Math.abs(b - a);
+    }
+    const result = invoke(node, fromId);
+    if (result === FAILED) return 0;
+    const d = isNumeric(result) ? Number(result) : NaN;
+    if (!Number.isFinite(d) || d < 0) {
+      fail(node.id, `returned ${show(result)}, expected a number of seconds → no wait`);
+      return 0;
+    }
+    return d;
   }
 
   function pickWeighted(node) {
@@ -223,6 +258,15 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
       const voice = { node: node.id, t0: t, t1: t + dur, dur, offset: start, buffer: buf, vol: volumeOf(node), gain: null, src: null, continued: false, parent: ev.parent ?? null };
       voices.add(voice);
       arm(voice);
+      return;
+    }
+
+    if (isWait(node)) {
+      const dur = waitSeconds(node, ev.from);
+      if (!(dur > MIN_DURATION)) return follow(node.id, 'out', ev.time, ev.hops + 1, ev.parent);
+      if (voices.size >= MAX_VOICES) { warning = `Voice limit (${MAX_VOICES}) reached — extra paths were dropped`; return; }
+      const t = Math.max(ev.time, now());
+      voices.add({ node: node.id, t0: t, t1: t + dur, dur, silent: true, src: null, gain: null, continued: false, parent: ev.parent ?? null });
       return;
     }
 
@@ -278,7 +322,7 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
       if (!master) { master = ctx.createGain(); master.gain.value = masterVolume; master.connect(ctx.destination); }
       if (!initialized) {
         initialized = true;
-        for (const n of getGraph().nodes) if (n.type === 'script' && n.mode === 'class') instantiate(n);
+        for (const n of getGraph().nodes) if (isScripted(n) && n.mode === 'class') instantiate(n);
       }
       push({ time: now() + 0.03, node: nodeId, from: null, hops: 0, parent: null, at });
       tick();
@@ -316,7 +360,7 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
       const t = now();
       let v = null;
       for (const x of voices) if (x.node === nodeId && x.t0 <= t && t < x.t1 && (!v || x.t0 > v.t0)) v = x;
-      if (!node || node.type !== 'audio' || !v) return false;
+      if (!node || node.type !== 'audio' || !v || v.silent) return false;
       const end = Math.min(node.end ?? v.buffer.duration, v.buffer.duration);
       const first = Math.max(0, Number(node.start) || 0);
       const pos = Math.min(Math.max(Number(position) || 0, first), end);

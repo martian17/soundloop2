@@ -10,6 +10,7 @@
   --counter: #e0902f;  /* counter: orange */
   --prob: #d4574f;     /* random: red */
   --script: #5cb25f;   /* script: green */
+  --wait: #b48ae0;     /* waits: violet */
   --error: #ff5c6c;
   --mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
 }
@@ -115,6 +116,7 @@ input.bad { border-color: var(--error); }
 #left li.counter .ico { background: var(--counter); }
 #left li.prob .ico { background: var(--prob); }
 #left li.script .ico { background: var(--script); }
+#left li.wait .ico { background: var(--wait); }
 #left li .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #left li .dur { flex: none; color: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums; }
 #left .empty { padding: 4px 12px; color: var(--dim); cursor: default; }
@@ -145,6 +147,7 @@ input.bad { border-color: var(--error); }
 .edge.counter { --c: var(--counter); }
 .edge.prob { --c: var(--prob); }
 .edge.script { --c: var(--script); }
+.edge.wait, .edge.waitrand, .edge.waitscript { --c: var(--wait); }
 .edge .line { fill: none; stroke: var(--c); stroke-width: 2.2; stroke-linecap: round; opacity: 0.85; pointer-events: none; }
 .edge .hit { fill: none; stroke: transparent; stroke-width: 14; cursor: pointer; pointer-events: stroke; }
 .edge:hover .line { opacity: 1; stroke-width: 3; }
@@ -164,6 +167,10 @@ path.temp { fill: none; stroke: var(--text); stroke-width: 2; stroke-dasharray: 
 .node.counter { --c: var(--counter); width: 190px; }
 .node.prob { --c: var(--prob); width: 170px; }
 .node.script { --c: var(--script); width: 170px; }
+.node.wait, .node.waitrand, .node.waitscript { --c: var(--wait); width: 170px; }
+.node.waitscript { width: 200px; }
+.node .waitbar { position: relative; height: 5px; margin: 4px 10px 2px; background: var(--bg); border-radius: 3px; overflow: hidden; }
+.node .waitbar .progress { background: var(--c); border-right: 0; }
 .node.selected { border-color: #d0d0d0; box-shadow: 0 0 0 1px #d0d0d0, 0 3px 10px rgba(0, 0, 0, 0.6); }
 .node.playing { border-color: var(--c); box-shadow: 0 0 0 1px var(--c), 0 0 18px color-mix(in srgb, var(--c) 70%, transparent); }
 .node.error { border-color: var(--error); }
