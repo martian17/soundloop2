@@ -9,12 +9,68 @@ const MAX_HOPS = 64;      // consecutive zero-length steps before a path is cut 
 const MAX_EVENTS = 4096;  // pending "fronts" cap, protects against exponential fan-out
 const MIN_DURATION = 0.0005;
 
-/** A node's volume as a gain factor (1 = unchanged). */
-export const volumeOf = (node) => (Number.isFinite(node?.volume) ? Math.min(4, Math.max(0, node.volume)) : 1);
-/** A node's pan: -1 = hard left, 0 = centre, 1 = hard right. */
-export const panOf = (node) => (Number.isFinite(node?.pan) ? Math.min(1, Math.max(-1, node.pan)) : 0);
+// --- mixer settings ------------------------------------------------------------
+// They live on plain objects (a node, or the master strip):
+//   volume   one gain factor for all channels, or an array with one per channel (1 = unchanged)
+//   chMute   indices of muted channels
+//   unlink   indices i of opened couplings between channel i and i + 1 (all coupled by default)
+//   leak     0..1, how much of the left side also goes to the right speaker and vice versa
+//   pan      -1..1,  mute / solo  booleans
+const clampVol = (x) => (Number.isFinite(x) ? Math.min(4, Math.max(0, x)) : 1);
+const indexList = (v) => (Array.isArray(v) ? v : []);
+
+/** Volume of each channel as a gain factor, ignoring mutes. */
+export function channelVolumes(o, count) {
+  const v = o?.volume;
+  return Array.from({ length: count }, (_, c) => clampVol(Array.isArray(v) ? v[Math.min(c, v.length - 1)] : v));
+}
+export const channelMuted = (o, c) => indexList(o?.chMute).includes(c);
+/** What each channel is multiplied by: its volume, or 0 when it is muted. */
+export const channelGains = (o, count) => channelVolumes(o, count).map((v, c) => (channelMuted(o, c) ? 0 : v));
+/** Which neighbouring channels have coupled faders: entry i is the pair (i, i + 1). */
+export const channelLinks = (o, count) => Array.from({ length: Math.max(0, count - 1) }, (_, i) => !indexList(o?.unlink).includes(i));
+/** One number for "how loud is this node" (its loudest channel), for thumbnails and the like. */
+export const volumeOf = (o) => Math.max(0, ...channelVolumes(o, Array.isArray(o?.volume) ? Math.max(1, o.volume.length) : 1));
+/** Pan: -1 = hard left, 0 = centre, 1 = hard right. */
+export const panOf = (o) => (Number.isFinite(o?.pan) ? Math.min(1, Math.max(-1, o.pan)) : 0);
+export const leakOf = (o) => (Number.isFinite(o?.leak) ? Math.min(1, Math.max(0, o.leak)) : 0);
 /** Channel gains of a pan position (balance law: the far side is turned down, nothing is boosted). */
 export const panGains = (pan) => [pan > 0 ? 1 - pan : 1, pan < 0 ? 1 + pan : 1];
+
+/**
+ * How much of each source channel goes to the left and to the right speaker: [[toLeft, toRight], …].
+ * Mono, quad and 5.1 follow the Web Audio down-mix rules; the other layouts follow the same idea
+ * (centre and surrounds at -3 dB, LFE left out).
+ */
+export function stereoWeights(count) {
+  const h = Math.SQRT1_2;
+  const L = [1, 0], R = [0, 1], C = [h, h], Ls = [h, 0], Rs = [0, h], LFE = [0, 0];
+  switch (count) {
+    case 1: return [[1, 1]];
+    case 2: return [L, R];
+    case 3: return [L, R, C];
+    case 4: return [[0.5, 0], [0, 0.5], [0.5, 0], [0, 0.5]];
+    case 5: return [L, R, C, Ls, Rs];
+    case 6: return [L, R, C, LFE, Ls, Rs];
+    case 8: return [L, R, C, LFE, Ls, Rs, Ls, Rs];
+    default: { // unknown layout: odd channels left, even channels right
+      const g = 1 / Math.sqrt(Math.ceil(count / 2));
+      return Array.from({ length: count }, (_, c) => (c % 2 ? [0, g] : [g, 0]));
+    }
+  }
+}
+
+/**
+ * The last stage of a strip as a 2×2 matrix [L→L, R→L, L→R, R→R].
+ * Leak adds each side to the other one; the result is scaled by 1/√(1+leak²) so that the
+ * loudness stays put. With one side muted and the leak fully open this is exactly an
+ * equal-power pan of the remaining side to the centre.
+ */
+export function outputMatrix(leak, pan) {
+  const k = 1 / Math.hypot(1, leak);
+  const [gl, gr] = panGains(pan);
+  return [gl * k, gl * k * leak, gr * k * leak, gr * k];
+}
 
 const errText = (e) => (e instanceof Error ? `${e.name !== 'Error' ? `${e.name}: ` : ''}${e.message}` : String(e));
 
@@ -74,7 +130,7 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
   let pausedAt = 0;          // audio-clock time at which playback was frozen
   let events = [];           // { time, node, from, hops, parent, at } — only lives within one tick
   // A front waiting in a wait node is a voice too, just a silent one ({ silent: true }, no buffer).
-  const voices = new Set();  // { node, t0, t1, dur, offset, base, buffer, vol, src, gain, continued, parent }
+  const voices = new Set();  // { node, t0, t1, dur, offset, base, buffer, src, continued, parent }
   const FAILED = Symbol('script could not run'); // its error is already on the node
   let flashes = [];          // { node, port, time } — branch decisions, for the UI
   const rt = new Map();      // node id -> runtime state
@@ -82,52 +138,73 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
   let warning = null;
 
   // --- mixing ---------------------------------------------------------------
-  // Every audio node plays through a bus of its own, and the buses meet in a master bus:
-  //   voice gain (the node's volume) -> bus [gate: mute/solo -> left/right: pan] -> master bus -> out
-  // The level meters read each bus after its pan, i.e. what that strip sends on.
-  const buses = new Map();   // node id -> bus
+  // Every audio node plays through a strip of its own, and the strips meet in the master strip:
+  //   source channels -> gate (mute/solo) -> one fader per channel (volume, channel mute)
+  //     -> mix-down to left/right -> leak and pan -> out
+  // Node meters read each channel after its fader; the master meters read what leaves the app.
+  const buses = new Map();     // node id -> strip that graph playback goes through
+  const previews = new Map();  // node id -> strip for auditioning that node (ignores its mute/solo)
   let masterBus = null;
-  let masterMix = { volume: 1, pan: 0, mute: false };
+  let masterMix = {};
   let meterData = null;
 
   function setParam(param, value, immediate = false) {
-    const ctx = getCtx();
     if (immediate || !param.setTargetAtTime) param.value = value;
-    else param.setTargetAtTime(value, ctx.currentTime, 0.008); // a few ms of glide: no zipper noise or clicks
+    else param.setTargetAtTime(value, getCtx().currentTime, 0.008); // a few ms of glide: no zipper noise or clicks
   }
 
-  function makeBus(destination) {
+  function makeBus(destination, channels) {
     const ctx = getCtx();
     const input = ctx.createGain();
-    input.channelCount = 2;                 // mono sources become centred stereo
+    input.channelCount = channels;
     input.channelCountMode = 'explicit';
-    input.channelInterpretation = 'speakers';
-    const split = ctx.createChannelSplitter(2), merge = ctx.createChannelMerger(2);
-    const left = ctx.createGain(), right = ctx.createGain();
+    input.channelInterpretation = channels <= 2 ? 'speakers' : 'discrete';
+    const split = ctx.createChannelSplitter(channels);
     input.connect(split);
-    split.connect(left, 0); split.connect(right, 1);
-    left.connect(merge, 0, 0); right.connect(merge, 0, 1);
+    const sums = [ctx.createGain(), ctx.createGain()]; // everything bound for the left / right
+    const nodes = [input, split, ...sums];
+    const chans = stereoWeights(channels).map((weights, c) => {
+      const fader = ctx.createGain();
+      split.connect(fader, c);
+      weights.forEach((w, side) => {
+        if (w === 0) return;
+        if (w === 1) return fader.connect(sums[side]);
+        const route = ctx.createGain();
+        route.gain.value = w;
+        fader.connect(route);
+        route.connect(sums[side]);
+        nodes.push(route);
+      });
+      return fader;
+    });
+    const matrix = [0, 1, 2, 3].map(() => ctx.createGain()); // L→L, R→L, L→R, R→R
+    const outs = [ctx.createGain(), ctx.createGain()];
+    const merge = ctx.createChannelMerger(2);
+    matrix.forEach((m, i) => { sums[i % 2].connect(m); m.connect(outs[i >> 1]); });
+    outs[0].connect(merge, 0, 0);
+    outs[1].connect(merge, 0, 1);
     merge.connect(destination);
-    return { input, split, left, right, merge, meters: null };
+    nodes.push(...chans, ...matrix, ...outs, merge);
+    return { channels, input, chans, matrix, outs, nodes, meters: null };
   }
 
   function dropBus(bus) {
-    for (const n of [bus.input, bus.split, bus.left, bus.right, bus.merge, ...(bus.meters ?? [])]) {
+    for (const n of [...bus.nodes, ...(bus.meters ?? [])]) {
       try { n.disconnect(); } catch { /* already gone */ }
     }
   }
 
-  function applyBus(bus, gate, pan, immediate) {
-    const [l, r] = panGains(pan);
+  /** Put mixer settings (see the top of this file) on a strip. */
+  function applyBus(bus, settings, gate, immediate) {
     setParam(bus.input.gain, gate, immediate);
-    setParam(bus.left.gain, l, immediate);
-    setParam(bus.right.gain, r, immediate);
+    channelGains(settings, bus.channels).forEach((g, c) => setParam(bus.chans[c].gain, g, immediate));
+    outputMatrix(leakOf(settings), panOf(settings)).forEach((g, i) => setParam(bus.matrix[i].gain, g, immediate));
   }
 
   function master() {
     if (!masterBus) {
-      masterBus = makeBus(getCtx().destination);
-      applyBus(masterBus, masterMix.mute ? 0 : masterMix.volume, masterMix.pan, true);
+      masterBus = makeBus(getCtx().destination, 2);
+      applyBus(masterBus, masterMix, masterMix.mute ? 0 : 1, true);
     }
     return masterBus;
   }
@@ -138,24 +215,26 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
     return !!node.solo || !nodes.some((n) => n.type === 'audio' && n.solo);
   }
 
-  function busOf(nodeId) {
-    let bus = buses.get(nodeId);
+  function stripFor(map, nodeId, channels, preview) {
+    let bus = map.get(nodeId);
+    if (bus && bus.channels !== channels) { dropBus(bus); bus = null; }
     if (!bus) {
-      bus = makeBus(master().input);
-      buses.set(nodeId, bus);
+      bus = makeBus(master().input, channels);
+      map.set(nodeId, bus);
       const nodes = getGraph().nodes, node = nodes.find((n) => n.id === nodeId);
-      if (node) applyBus(bus, audible(node, nodes) ? 1 : 0, panOf(node), true);
+      if (node) applyBus(bus, node, preview || audible(node, nodes) ? 1 : 0, true);
     }
     return bus;
   }
+  const busOf = (nodeId, channels) => stripFor(buses, nodeId, channels, false);
 
-  /** Peak level (linear) of each side of a bus over the last few milliseconds. */
-  function readMeters(bus) {
+  /** Peak level (linear) at each of these points over the last few milliseconds. */
+  function readMeters(bus, taps) {
     if (!bus.meters) {
-      bus.meters = [bus.left, bus.right].map((side) => {
+      bus.meters = taps.map((tap) => {
         const a = getCtx().createAnalyser();
         a.fftSize = 2048;
-        side.connect(a);
+        tap.connect(a);
         return a;
       });
     }
@@ -194,8 +273,7 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
     if (!v.src) return;
     try { v.src.stop(); } catch { /* never started */ }
     v.src.disconnect();
-    v.gain.disconnect();
-    v.src = v.gain = null;
+    v.src = null;
   }
 
   /** (Re)create the audio source of a voice so it sounds from wherever the clock is now. */
@@ -206,12 +284,8 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
     const t = ctx.currentTime;
     if (v.t1 - Math.max(t, v.t0) <= 0) return;
     const src = ctx.createBufferSource();
-    const gain = ctx.createGain();
-    gain.gain.value = v.vol;
-    gain.connect(busOf(v.node).input);
     src.buffer = v.buffer;
-    src.connect(gain);
-    v.gain = gain;
+    src.connect(busOf(v.node, v.buffer.numberOfChannels || 2).input);
     // v.offset is a position in the file; v.base is where in the file this buffer begins
     if (v.t0 >= t) src.start(v.t0, v.offset - v.base, v.dur); // exact length, so consecutive pieces join seamlessly
     else src.start(t, v.offset - v.base + (t - v.t0), v.t1 - t);
@@ -348,7 +422,7 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
       if (!(dur > MIN_DURATION)) return follow(node.id, 'out', ev.time, ev.hops + 1, ev.parent);
       if (voices.size >= MAX_VOICES) { warning = `Voice limit (${MAX_VOICES}) reached — extra paths were dropped`; return; }
       const t = Math.max(ev.time, now());
-      const voice = { node: node.id, t0: t, t1: t + dur, dur, offset: start, base, buffer: buf, vol: volumeOf(node), gain: null, src: null, continued: false, parent: ev.parent ?? null };
+      const voice = { node: node.id, t0: t, t1: t + dur, dur, offset: start, base, buffer: buf, src: null, continued: false, parent: ev.parent ?? null };
       voices.add(voice);
       arm(voice);
       return;
@@ -359,7 +433,7 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
       if (!(dur > MIN_DURATION)) return follow(node.id, 'out', ev.time, ev.hops + 1, ev.parent);
       if (voices.size >= MAX_VOICES) { warning = `Voice limit (${MAX_VOICES}) reached — extra paths were dropped`; return; }
       const t = Math.max(ev.time, now());
-      voices.add({ node: node.id, t0: t, t1: t + dur, dur, silent: true, src: null, gain: null, continued: false, parent: ev.parent ?? null });
+      voices.add({ node: node.id, t0: t, t1: t + dur, dur, silent: true, src: null, continued: false, parent: ev.parent ?? null });
       return;
     }
 
@@ -492,58 +566,54 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
     forget(nodeId) {
       for (const v of [...voices]) if (v.node === nodeId && voices.has(v)) kill(v);
       rt.delete(nodeId);
-      const bus = buses.get(nodeId);
-      if (bus) { dropBus(bus); buses.delete(nodeId); }
+      for (const map of [buses, previews]) {
+        const bus = map.get(nodeId);
+        if (bus) { dropBus(bus); map.delete(nodeId); }
+      }
       if (!voices.size) { paused = false; stopTimer(); }
     },
 
-    /** A node's volume changed: apply it to the fronts already sounding on it. */
-    setVolume(nodeId, value) {
-      for (const v of voices) {
-        if (v.node !== nodeId) continue;
-        v.vol = value;
-        if (v.gain) setParam(v.gain.gain, value);
-      }
-    },
-
     /**
-     * Mixer settings on the nodes changed (volume, pan, mute, solo): apply them to what is sounding.
-     * Muting never stops a front; it keeps moving through the graph, silently.
+     * Mixer settings on the nodes changed (volumes, channel mutes, leak, pan, mute, solo): apply
+     * them to what is sounding. Muting never stops a front; it keeps moving through the graph, silently.
      */
     refreshMix() {
       const nodes = getGraph().nodes;
       const byId = new Map(nodes.map((n) => [n.id, n]));
-      for (const [id, bus] of buses) {
-        const node = byId.get(id);
-        if (node) applyBus(bus, audible(node, nodes) ? 1 : 0, panOf(node));
-      }
-      for (const v of voices) {
-        const node = byId.get(v.node);
-        if (!node || v.silent || v.vol === volumeOf(node)) continue;
-        v.vol = volumeOf(node);
-        if (v.gain) setParam(v.gain.gain, v.vol);
+      for (const [map, preview] of [[buses, false], [previews, true]]) {
+        for (const [id, bus] of map) {
+          const node = byId.get(id);
+          if (node) applyBus(bus, node, preview || audible(node, nodes) ? 1 : 0);
+        }
       }
     },
 
-    /** Master strip: a number sets just the volume, an object any of { volume, pan, mute }. */
-    setMaster(value) {
-      masterMix = { ...masterMix, ...(typeof value === 'number' ? { volume: value } : value) };
-      if (masterBus) applyBus(masterBus, masterMix.mute ? 0 : masterMix.volume, masterMix.pan);
+    /** Master strip: the same settings object as a node's (volume, chMute, leak, pan, mute). */
+    setMaster(settings) {
+      masterMix = settings;
+      if (masterBus) applyBus(masterBus, masterMix, masterMix.mute ? 0 : 1);
     },
 
-    /** Where other sounds of the app (auditioning, previews) should connect to pass the master strip. */
-    output: () => master().input,
+    /**
+     * Where to connect a sound that auditions a node outside graph playback: a strip with the
+     * node's own channel volumes, leak and pan that ignores its mute and solo, into the master.
+     */
+    previewInput: (nodeId, channels) => stripFor(previews, nodeId, channels, true).input,
 
-    /** Peak levels [left, right] of a node's strip, or of 'master'. Null while it has never sounded. */
+    /**
+     * Peak levels. For a node: one per source channel, after its fader. For 'master': left and
+     * right as they leave the app. Null while that strip has never sounded.
+     */
     levels(id) {
-      const bus = id === 'master' ? masterBus : buses.get(id);
-      return bus ? readMeters(bus) : null;
+      if (id === 'master') return masterBus ? readMeters(masterBus, masterBus.outs) : null;
+      const bus = buses.get(id);
+      return bus ? readMeters(bus, bus.chans) : null;
     },
 
-    /** Current gains of a node's strip (for tests and debugging). */
+    /** Current gains of a strip (for tests and debugging). */
     mix(id) {
       const bus = id === 'master' ? masterBus : buses.get(id);
-      return bus ? { gate: bus.input.gain.value, left: bus.left.gain.value, right: bus.right.gain.value } : null;
+      return bus ? { gate: bus.input.gain.value, channels: bus.chans.map((c) => c.gain.value), matrix: bus.matrix.map((m) => m.gain.value) } : null;
     },
 
     clearError(nodeId) {

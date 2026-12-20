@@ -277,9 +277,9 @@ const fmtFreq = (f) => (f >= 1000 ? `${+(f / 1000).toFixed(f >= 10000 ? 0 : 1)} 
  * The editor lives in #spectrum. open() shows it for one piece of audio and resolves when the
  * user leaves it: with the new stroke list if anything changed, otherwise with null.
  */
-export function createSpectrumEditor({ getCtx, getOutput }) {
+export function createSpectrumEditor({ getCtx }) {
   const root = $('#spectrum'), wrap = $('#sp-wrap'), canvas = $('#sp-canvas');
-  let job = null;        // { name, chans, sr, start, end, volume, original, resolve }
+  let job = null;        // { name, chans, sr, start, end, getOutput, original, resolve }
   let strokes = [];      // working copy
   let redoStack = [];
   let live = null;       // stroke being drawn
@@ -451,10 +451,9 @@ export function createSpectrumEditor({ getCtx, getOutput }) {
     }
     const ctx = getCtx();
     ctx.resume();
-    const src = ctx.createBufferSource(), gain = ctx.createGain();
+    const src = ctx.createBufferSource();
     src.buffer = previewCache.buffer;
-    gain.gain.value = mine.volume;
-    src.connect(gain); gain.connect(getOutput());
+    src.connect(mine.getOutput()); // the caller decides what the preview plays through
     const offset = view.t0;
     const it = (preview = { src, startedAt: ctx.currentTime + 0.02, offset });
     src.start(it.startedAt, offset - mine.start);
@@ -541,9 +540,9 @@ export function createSpectrumEditor({ getCtx, getOutput }) {
   return {
     get isOpen() { return !!job; },
 
-    open({ name, chans, sampleRate, start, end, volume, strokes: initial }) {
+    open({ name, chans, sampleRate, start, end, getOutput, strokes: initial }) {
       return new Promise((resolve) => {
-        job = { name, chans, sr: sampleRate, start, end, volume, original: initial, resolve };
+        job = { name, chans, sr: sampleRate, start, end, getOutput, original: initial, resolve };
         strokes = initial;
         redoStack = [];
         tool = 'e';

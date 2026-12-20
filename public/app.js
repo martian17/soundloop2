@@ -1,4 +1,4 @@
-import { createEngine, compileScript, nodeName, volumeOf, panOf, isScripted, isWait } from './engine.js';
+import { createEngine, compileScript, nodeName, volumeOf, panOf, leakOf, channelVolumes, channelGains, channelMuted, channelLinks, isScripted, isWait } from './engine.js';
 import { createMixer } from './mixer.js';
 import { createSpectrumEditor, applyMask, strokesHash, cleanStrokes } from './spectrum.js';
 
@@ -286,9 +286,7 @@ function sanitize(p) {
     if (n.type === 'audio') {
       n.start = Math.max(0, Number(raw.start) || 0);
       n.end = Number.isFinite(raw.end) ? raw.end : null;
-      if (raw.volume != null) n.volume = volumeOf(raw);
-      if (panOf(raw)) n.pan = panOf(raw); else delete n.pan;
-      for (const key of ['mute', 'solo']) { if (raw[key] === true) n[key] = true; else delete n[key]; }
+      cleanMix(n, raw);
       delete n.strokes; // strokes only ever come from the mask file
       if (typeof n.mask !== 'string') delete n.mask;
     }
@@ -773,7 +771,7 @@ function splitNode(n, t) {
   t = Math.round(t * sr) / sr; // cut on a sample boundary so the two halves join seamlessly
   if (!(t > n.start && t < n.end)) return;
   const b = { id: uid(), type: 'audio', asset: n.asset, start: t, end: n.end, x: n.x + 250, y: n.y };
-  for (const key of ['volume', 'pan', 'mute', 'solo']) if (n[key] != null) b[key] = n[key];
+  cleanMix(b, n);
   if (n.strokes?.length) b.strokes = n.strokes; // strokes are in file time, so both halves keep their share
   // drop it to the right of the first half, sliding down past anything already there
   const boxes = graph.nodes.map((o) => {
@@ -1276,9 +1274,10 @@ function drawWave() {
   // one lane per channel
   const lanes = a.buffer.numberOfChannels, laneTop = RULER + 2, laneH = (H - RULER - 4) / lanes;
   const names = channelNames(lanes);
+  const gains = channelGains(n, lanes); // a muted channel is drawn silent
   for (let c = 0; c < lanes; c++) {
     const y = laneTop + c * laneH;
-    paintWave(g, a, t0, t1, 0, y, W, laneH, css('--audio'), [n.start, n.end], '#2b4257', c, volumeOf(n));
+    paintWave(g, a, t0, t1, 0, y, W, laneH, css('--audio'), [n.start, n.end], '#2b4257', c, gains[c]);
     if (c) { g.fillStyle = css('--line'); g.fillRect(0, Math.round(y), W, 1); }
   }
 
@@ -1502,25 +1501,49 @@ function drawWave() {
 }
 
 // --- mixer: master strip plus one strip per selected audio node
-// Node settings (volume, pan, mute, solo) live on the nodes and so are saved and undoable;
-// the master strip belongs to this browser, not to the project.
+// Node settings (channel volumes and mutes, couplings, leak, pan, mute, solo) live on the nodes
+// and so are saved and undoable; the master strip belongs to this browser, not to the project.
 const MASTER_KEY = 'soundloop.mixer';
+const MIX_KEYS = ['volume', 'chMute', 'unlink', 'leak', 'pan', 'mute', 'solo'];
+
+/** Copy the mixer settings of `raw` onto `o`, keeping only valid, non-default values. */
+function cleanMix(o, raw, { solo = true } = {}) {
+  const indices = (v) => [...new Set((Array.isArray(v) ? v : []).filter((i) => Number.isInteger(i) && i >= 0 && i < 64))].sort((x, y) => x - y);
+  for (const key of MIX_KEYS) delete o[key];
+  if (Array.isArray(raw?.volume) && raw.volume.length) {
+    const v = channelVolumes(raw, raw.volume.length).map((x) => Math.round(x * 1e5) / 1e5);
+    if (v.some((x) => x !== v[0])) o.volume = v;
+    else if (v[0] !== 1) o.volume = v[0];
+  } else if (raw?.volume != null && volumeOf(raw) !== 1) o.volume = Math.round(volumeOf(raw) * 1e5) / 1e5;
+  for (const key of ['chMute', 'unlink']) if (indices(raw?.[key]).length) o[key] = indices(raw[key]);
+  if (leakOf(raw)) o.leak = leakOf(raw);
+  if (panOf(raw)) o.pan = panOf(raw);
+  if (raw?.mute === true) o.mute = true;
+  if (solo && raw?.solo === true) o.solo = true;
+  return o;
+}
+/** Flip one index in a list of indices kept on `o[key]`. */
+function toggleIndex(o, key, index) {
+  const set = new Set(Array.isArray(o[key]) ? o[key] : []);
+  if (!set.delete(index)) set.add(index);
+  if (set.size) o[key] = [...set].sort((x, y) => x - y); else delete o[key];
+}
+
 const masterMix = (() => {
-  const mix = { volume: 1, pan: 0, mute: false };
   try {
     const saved = JSON.parse(localStorage.getItem(MASTER_KEY) ?? 'null');
-    if (saved && typeof saved === 'object') {
-      mix.volume = volumeOf(saved);
-      mix.pan = panOf(saved);
-      mix.mute = !!saved.mute;
-    } else {
-      const pct = Number(localStorage.getItem('soundloop.master')); // setting of earlier versions, in percent
-      if (pct > 0 && pct <= 100) mix.volume = pct / 100;
-    }
+    if (saved && typeof saved === 'object') return cleanMix({}, saved, { solo: false });
+    const pct = Number(localStorage.getItem('soundloop.master')); // setting of earlier versions, in percent
+    if (pct > 0 && pct < 100) return { volume: pct / 100 };
   } catch { /* defaults */ }
-  return mix;
+  return {};
 })();
 engine.setMaster(masterMix);
+
+/** How many channels a node's audio has (two is assumed until its file is decoded). */
+const channelsOf = (n) => assets.get(n.asset)?.chans?.length ?? 2;
+/** What each channel of a node is multiplied by: its volume, or 0 when muted. */
+const nodeGains = (n) => channelGains(n, channelsOf(n));
 
 /** Is this audio node heard, given mutes and solos? (Same rule as the engine.) */
 const anySolo = () => graph.nodes.some((n) => n.type === 'audio' && n.solo);
@@ -1541,45 +1564,50 @@ function paintMix() {
   engine.refreshMix();
 }
 
-function setNodeMix(id, patch) {
-  const n = nodeById(id);
-  if (n?.type !== 'audio') return;
-  if ('volume' in patch) {
-    const v = Math.round(volumeOf(patch) * 1e5) / 1e5;
-    if (v === 1) delete n.volume; else n.volume = v;
+/** A change to what a node's channels sound like: redraw its waveforms too. */
+function nodeMixChanged(n, channels = false) {
+  if (channels) {
     refreshAudioNode(n);
     if (selNode() === n) drawWave();
   }
-  if ('pan' in patch) { if (panOf(patch)) n.pan = panOf(patch); else delete n.pan; }
-  mixChanged();
-}
-
-/** M and S buttons: toggle this node, clear the flag everywhere, or leave it on this node only. */
-function flagNode(id, key, mode) {
-  const n = nodeById(id);
-  if (n?.type !== 'audio') return;
-  const was = !!n[key];
-  if (mode !== 'toggle') for (const o of graph.nodes) delete o[key];
-  if (mode === 'only' || (mode === 'toggle' && !was)) n[key] = true;
-  else delete n[key];
-  mixChanged();
-}
-
-function mixChanged() {
   paintMix();
   mixer.render();
   scheduleSave();
   kick();
 }
 
-function setMasterMix(patch) {
-  if ('volume' in patch) masterMix.volume = volumeOf(patch);
-  if ('pan' in patch) masterMix.pan = panOf(patch);
-  if ('mute' in patch) masterMix.mute = !!patch.mute;
+/** M and S buttons: toggle this node, clear the flag everywhere, or leave it on this node only. */
+function flagNode(n, key, mode) {
+  const was = !!n[key];
+  if (mode !== 'toggle') for (const o of graph.nodes) delete o[key];
+  if (mode === 'only' || (mode === 'toggle' && !was)) n[key] = true;
+  else delete n[key];
+  nodeMixChanged(n);
+}
+
+function masterChanged() {
   engine.setMaster(masterMix);
   localStorage.setItem(MASTER_KEY, JSON.stringify(masterMix));
   mixer.render();
   kick();
+}
+
+/** The part of a strip descriptor that reads and writes mixer settings kept on `o`. */
+function stripControls(o, count, changed) {
+  return {
+    state: () => ({
+      gains: channelVolumes(o, count),
+      chMute: Array.from({ length: count }, (_, c) => channelMuted(o, c)),
+      links: channelLinks(o, count),
+      pan: panOf(o), leak: leakOf(o), mute: !!o.mute, solo: !!o.solo,
+    }),
+    set(patch) {
+      cleanMix(o, { ...o, ...(patch.gains ? { volume: patch.gains } : {}), ...('pan' in patch ? { pan: patch.pan } : {}), ...('leak' in patch ? { leak: patch.leak } : {}) });
+      changed(!!patch.gains);
+    },
+    toggleChannelMute(c) { toggleIndex(o, 'chMute', c); changed(true); },
+    toggleLink(i) { toggleIndex(o, 'unlink', i); changed(false); },
+  };
 }
 
 const mixer = createMixer({
@@ -1587,19 +1615,23 @@ const mixer = createMixer({
   getLevels: (id) => (audioCtx ? engine.levels(id) : null),
   getStrips() {
     const solo = anySolo();
+    const master = stripControls(masterMix, 2, masterChanged);
     const list = [{
-      id: 'master', name: 'MASTER', title: 'Everything you hear passes through this strip', master: true,
-      state: () => ({ ...masterMix, solo: false, silenced: masterMix.mute }),
-      set: setMasterMix,
-      flag: () => setMasterMix({ mute: !masterMix.mute }),
+      id: 'master', name: 'MASTER', title: 'Everything you hear passes through this strip', master: true, channels: ['L', 'R'],
+      ...master,
+      state: () => ({ ...master.state(), solo: false, silenced: !!masterMix.mute }),
+      flag() { if (masterMix.mute) delete masterMix.mute; else masterMix.mute = true; masterChanged(); },
     }];
     for (const n of graph.nodes) {
       if (n.type !== 'audio' || !multi.has(n.id)) continue;
+      const count = channelsOf(n);
+      const controls = stripControls(n, count, (channels) => nodeMixChanged(n, channels));
       list.push({
         id: n.id, name: nodeName(n), title: n.end == null ? n.asset : `${n.asset}  ${fmt(n.start)} – ${fmt(n.end)}`,
-        state: () => ({ volume: volumeOf(n), pan: panOf(n), mute: !!n.mute, solo: !!n.solo, silenced: !isAudible(n, solo) }),
-        set: (patch) => setNodeMix(n.id, patch),
-        flag: (key, mode) => flagNode(n.id, key, mode),
+        channels: count === 1 ? ['M'] : channelNames(count),
+        ...controls,
+        state: () => ({ ...controls.state(), silenced: !isAudible(n, solo) }),
+        flag: (key, mode) => flagNode(n, key, mode),
       });
     }
     return list;
@@ -1613,7 +1645,7 @@ const bakeJobs = new Map(); // node id -> 'baking' | { error, sig }
 
 /** Everything the baked file depends on; a different signature means the file is stale. */
 function bakeSig(n) {
-  return [n.asset, n.start, n.end, volumeOf(n), strokesHash(n.strokes)].join('|');
+  return [n.asset, n.start, n.end, nodeGains(n).join(','), strokesHash(n.strokes)].join('|');
 }
 
 function bakeFileName(n) {
@@ -1631,7 +1663,7 @@ async function renderPiece(n) {
 }
 
 /** 16-bit PCM WAV. */
-function encodeWav(channels, sampleRate, gain = 1) {
+function encodeWav(channels, sampleRate, gains = []) {
   const count = channels.length, frames = channels[0]?.length ?? 0;
   const bytes = frames * count * 2;
   const view = new DataView(new ArrayBuffer(44 + bytes));
@@ -1643,7 +1675,7 @@ function encodeWav(channels, sampleRate, gain = 1) {
   text(36, 'data'); view.setUint32(40, bytes, true);
   const out = new Int16Array(view.buffer, 44, frames * count);
   for (let c = 0; c < count; c++) {
-    const d = channels[c];
+    const d = channels[c], gain = gains[c] ?? 1;
     for (let i = 0, o = c; i < frames; i++, o += count) {
       const v = d[i] * gain;
       out[o] = v >= 1 ? 32767 : v <= -1 ? -32768 : Math.round(v * 32767);
@@ -1664,7 +1696,7 @@ async function bakeNode(id) {
     const res = await fetch('/api/generated/' + encodeURIComponent(name), {
       method: 'PUT',
       headers: { 'content-type': 'audio/wav' },
-      body: encodeWav(piece.channels, piece.sampleRate, volumeOf(n)),
+      body: encodeWav(piece.channels, piece.sampleRate, nodeGains(n)),
     });
     if (!res.ok) throw new Error(generatedError(res.status, await res.text()));
     bakeJobs.delete(id);
@@ -1771,7 +1803,7 @@ function pieceBuffer(node) {
   return buffer ? { buffer, base: 0 } : null;
 }
 
-const spectrum = createSpectrumEditor({ getCtx: ctx, getOutput: () => engine.output() });
+const spectrum = createSpectrumEditor({ getCtx: ctx });
 
 $('#w-spectrum').addEventListener('click', async () => {
   const n = selNode();
@@ -1781,7 +1813,8 @@ $('#w-spectrum').addEventListener('click', async () => {
   const id = n.id;
   const strokes = await spectrum.open({
     name: nodeName(n), chans: a.chans, sampleRate: a.buffer.sampleRate,
-    start: n.start, end: n.end, volume: volumeOf(n), strokes: n.strokes ?? [],
+    start: n.start, end: n.end, strokes: n.strokes ?? [],
+    getOutput: () => engine.previewInput(id, a.chans.length), // the node's own channel volumes, leak and pan
   });
   const node = nodeById(id);
   if (!strokes || !node) return;
@@ -1817,10 +1850,8 @@ function toggleAudition() {
   const piece = pieceBuffer(n);
   const src = c.createBufferSource();
   src.buffer = piece.buffer;
-  const gain = c.createGain();
-  gain.gain.value = volumeOf(n);
-  src.connect(gain);
-  gain.connect(engine.output()); // through the master strip, so its fader and meters apply
+  // through a strip with the node's channel volumes, leak and pan (but not its mute or solo), then the master
+  src.connect(engine.previewInput(n.id, piece.buffer.numberOfChannels));
   const mine = (audition = { src, t0: c.currentTime + 0.02, offset: from });
   src.start(mine.t0, from - piece.base, n.end - from);
   src.onended = () => { if (audition === mine) { audition = null; syncAudition(); kick(); } };

@@ -29,18 +29,31 @@ The graph autosaves to `.soundloop.json` inside the folder you opened; baked aud
 - **Mixer**: the strips at the bottom right work like the strips of a DAW mixer. There is
   one for the master output and one for every selected audio node (Shift+click nodes to see
   several side by side).
-  - *Fader*: volume in dB, from -inf to +12. Drag it (it moves from where it is), use the
-    wheel, hold Ctrl for fine steps, double-click for 0 dB, or type a value into the dB field.
-  - *Meters*: peak level after the fader, with a hold line. The number on top is the highest
-    peak so far and turns red above 0 dB; click the meter to clear it.
+  - *Faders*: one per channel (left and right, or more for surround files), in dB from -inf
+    to +12. Drag one (it moves from where it is), use the wheel, hold Ctrl for fine steps,
+    double-click for 0 dB, or type a value into the dB field above it.
+  - *Coupling*: neighbouring faders are coupled, so moving one moves the others and keeps
+    the dB difference between them. Click the link button between two faders to open that
+    coupling and set them separately; click again to couple them as they now stand. A file
+    with five channels has four couplings, one between each pair of neighbours.
+  - *Channel mute*: the button under each fader mutes that channel alone, coupled or not.
+  - *Meters*: peak level with a hold line, per channel after its fader (on the master: what
+    leaves the app). The number on top is the highest peak so far and turns red above 0 dB;
+    click a meter to clear it.
   - *Pan knob*: drag, wheel, double-click to centre.
-  - *M / S*: mute and solo. Ctrl+click clears it on every node, Ctrl+Alt+click leaves it on
-    this node only. A muted node keeps playing through the graph, silently. Muted and soloed
-    nodes are marked on the graph.
+  - *Leak knob*: sends the left side to the right speaker as well, and the right to the
+    left. At 100% both speakers play everything, so with the right channel muted you hear
+    the left channel on both sides. The level is compensated (-3 dB at 100%) so that
+    opening the leak does not make things louder.
+  - *M / S*: mute and solo the whole node. Ctrl+click clears it on every node,
+    Ctrl+Alt+click leaves it on this node only. A muted node keeps playing through the
+    graph, silently. Muted and soloed nodes are marked on the graph.
+  - Files that are not stereo are mixed down to two speakers: centre and surround channels
+    at -3 dB, the LFE channel left out.
   - Node settings are saved with the project and can be undone; the master strip is
     remembered by the browser.
 - **Bake**: *Bake* writes the selected audio node(s) to `soundloop-generated/<file>.<id>.wav`
-  inside the folder you opened (16-bit WAV, volume applied; pan, mute and solo are not). A baked node stays linked to
+  inside the folder you opened (16-bit WAV, channel volumes and channel mutes applied; leak, pan, mute and solo are not). A baked node stays linked to
   its file: change the node and the file is rewritten shortly after.
 - **Spectrum editor**: *Spectrum* opens a spectrogram of the selected node. Paint with the
   eraser to remove sound by time and frequency (Restore paints it back; E / R switch tools,
