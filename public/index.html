@@ -57,6 +57,7 @@
       <div id="d-help">
         <p><b>Build a graph.</b> Drag assets or branch nodes from the left onto the canvas. Drag from a node's right-hand circle to another node to set what plays next. Several lines from one circle play together; a line back to an earlier node makes a loop.</p>
         <p><b>Cut audio.</b> Select an audio node to see its waveform here, pick a position and split it into two connected nodes. Drag the green start/end handles to move a cut afterwards (both halves of a split move together; hold Alt to move one alone), or nudge with ← → (Shift: 10 ms, Ctrl: one sample). Triangles at the bottom mark cuts of other nodes from the same file: click a handle (or set the cursor), then click a triangle to move it exactly onto that cut.</p>
+        <p><b>Edit the spectrum.</b> <i>Spectrum</i> opens the selected node's spectrogram; paint with the eraser to remove sound. Leaving the editor saves the mask and the edited audio in <code>soundloop-generated/</code> (✎ marks edited nodes).</p>
         <p><b>Play.</b> Press ▶ on any node to start a playing front there; ■ on a playing node removes its front. With an audio node selected, click the time ruler above the waveform to jump its front to that position (or start one there). Pause freezes every front; Reset stops everything and resets counters and class scripts.</p>
       </div>
       <p id="d-note" hidden></p>
@@ -80,6 +81,7 @@
         <input id="w-vol" class="vol" type="range" min="0" max="200" step="1" value="100" title="Volume of this node (double-click to reset to 100%)">
         <span id="w-volv" class="dim">100%</span>
         <button id="w-bake" title="Write the selected node(s) out as WAV files in the soundloop-generated folder. A baked node's file is refreshed automatically when the node changes.">⤓ Bake</button>
+        <button id="w-spectrum" title="Open the spectrum editor: erase parts of this node's sound by painting on its spectrogram">◩ Spectrum</button>
         <span class="sep"></span>
         <button id="w-zout" title="Zoom out">−</button>
         <button id="w-zin" title="Zoom in">+</button>
@@ -105,6 +107,37 @@
       <textarea id="s-code" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
     </section>
   </footer>
+
+  <div id="spectrum" hidden>
+    <div class="bar">
+      <strong id="sp-name"></strong>
+      <span id="sp-range" class="dim"></span>
+      <span id="sp-info" class="dim"></span>
+      <span class="spacer"></span>
+      <div class="seg" id="sp-tools">
+        <button data-tool="e" title="Erase: paint over the sound you want gone (E)">Eraser</button>
+        <button data-tool="r" title="Restore: paint erased sound back (R)">Restore</button>
+      </div>
+      <label for="sp-size">Size</label>
+      <input id="sp-size" class="vol" type="range" min="3" max="120" step="1" value="22" title="Brush size ([ and ])">
+      <label for="sp-strength">Strength</label>
+      <input id="sp-strength" class="vol" type="range" min="5" max="100" step="5" value="100" title="How much of the sound a stroke removes">
+      <button id="sp-undo" title="Undo stroke (Ctrl+Z)">↶</button>
+      <button id="sp-redo" title="Redo stroke (Ctrl+Shift+Z)">↷</button>
+      <button id="sp-clear" title="Remove every stroke">Clear</button>
+      <span class="sep"></span>
+      <button id="sp-play" title="Listen to the edited result from the left edge of the view (Space)">▶ Preview</button>
+      <button id="sp-zout" title="Zoom out">−</button>
+      <button id="sp-zin" title="Zoom in">+</button>
+      <button id="sp-fit" title="Show the whole piece">Fit</button>
+      <span class="sep"></span>
+      <button id="sp-done" title="Leave the editor: saves the mask and bakes the edited audio (Esc)">Done</button>
+    </div>
+    <div id="sp-wrap">
+      <canvas id="sp-canvas"></canvas>
+      <div id="sp-msg"></div>
+    </div>
+  </div>
 </div>
 <script type="module" src="app.js"></script>
 </body>

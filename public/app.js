@@ -1,4 +1,5 @@
 import { createEngine, compileScript, nodeName, volumeOf, isScripted, isWait } from './engine.js';
+import { createSpectrumEditor, applyMask, strokesHash, cleanStrokes } from './spectrum.js';
 
 // ---------------------------------------------------------------- helpers
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -123,7 +124,7 @@ const selNode = () => (selected?.kind === 'node' ? nodeById(selected.id) : null)
 const engine = createEngine({
   getCtx: ctx,
   getGraph: () => graph,
-  getBuffer: (path) => assets.get(path)?.buffer ?? null,
+  getBuffer: (node) => pieceBuffer(node),
   onChange: () => kick(),
 });
 
@@ -190,12 +191,53 @@ function scheduleSave() {
 function projectFile() {
   const live = new Set(graph.nodes.map((n) => n.id));
   const baked = Object.fromEntries(Object.entries(graph.baked).filter(([id]) => live.has(id)));
-  return { version: 1, nodes: graph.nodes, edges: graph.edges, view: graph.view, baked };
+  // Spectrum strokes are not stored here: they live in a mask file next to the baked audio,
+  // and the node only records which file that is.
+  const nodes = graph.nodes.map((n) => {
+    if (n.type !== 'audio') return n;
+    const { strokes, mask, ...rest } = n;
+    if (strokes === undefined) return mask ? { ...rest, mask } : rest; // mask file not loaded: keep the link as it was
+    return strokes.length ? { ...rest, mask: `${generatedDir}/${maskFileName(n)}` } : rest;
+  });
+  return { version: 1, nodes, edges: graph.edges, view: graph.view, baked };
+}
+
+const maskWritten = new Map(); // node id -> mask file content last written
+const maskFileName = (n) => bakeFileName(n).replace(/\.wav$/, '.mask.json');
+const maskFileBody = (n) => JSON.stringify({ version: 1, asset: n.asset, strokes: n.strokes });
+
+async function saveMasks() {
+  for (const n of graph.nodes) {
+    if (n.type !== 'audio' || !n.strokes?.length) continue;
+    const body = maskFileBody(n);
+    if (maskWritten.get(n.id) === body) continue;
+    const res = await fetch('/api/generated/' + encodeURIComponent(maskFileName(n)), {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body,
+    });
+    if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+    maskWritten.set(n.id, body);
+  }
+}
+
+/** Read the strokes of every node that links to a mask file. */
+async function loadMasks() {
+  await Promise.all(graph.nodes.map(async (n) => {
+    if (n.type !== 'audio' || typeof n.mask !== 'string') return;
+    try {
+      const res = await fetch('/generated/' + encodeURIComponent(n.mask.split('/').pop()));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      n.strokes = cleanStrokes((await res.json()).strokes);
+      maskWritten.set(n.id, maskFileBody(n));
+    } catch { /* leave strokes undefined: the node plays unedited and keeps its link */ }
+  }));
 }
 
 async function save() {
   const el = $('#save');
   try {
+    await saveMasks();
     const res = await fetch('/api/project', {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
@@ -233,6 +275,8 @@ function sanitize(p) {
       n.start = Math.max(0, Number(raw.start) || 0);
       n.end = Number.isFinite(raw.end) ? raw.end : null;
       if (raw.volume != null) n.volume = volumeOf(raw);
+      delete n.strokes; // strokes only ever come from the mask file
+      if (typeof n.mask !== 'string') delete n.mask;
     }
     g.nodes.push(n);
   }
@@ -315,6 +359,7 @@ function loadAsset(path) {
     renderAssets();
     renderNodes();
     renderEdges();
+    scheduleSync(); // spectrum-edited pieces get rendered in the background
     if (selNode()?.asset === path) { resetWave(); renderDetail(); }
     kick();
     return a;
@@ -442,7 +487,7 @@ function buildNode(n) {
     const ready = a?.state === 'ready' && n.end != null;
     body.append(
       h('div', { class: 'thumb' }, h('canvas'), h('div', { class: 'progress' })),
-      h('div', { class: 'meta', text: ready ? `${fmt(n.start)} – ${fmt(n.end)}` : a?.state === 'error' || !a ? 'unavailable' : 'decoding…' }),
+      h('div', { class: 'meta', text: ready ? metaText(n) : a?.state === 'error' || !a ? 'unavailable' : 'decoding…' }),
     );
     el.append(port('out'));
   } else if (n.type === 'counter') {
@@ -710,6 +755,8 @@ function splitNode(n, t) {
   t = Math.round(t * sr) / sr; // cut on a sample boundary so the two halves join seamlessly
   if (!(t > n.start && t < n.end)) return;
   const b = { id: uid(), type: 'audio', asset: n.asset, start: t, end: n.end, x: n.x + 250, y: n.y };
+  if (n.volume != null) b.volume = n.volume;
+  if (n.strokes?.length) b.strokes = n.strokes; // strokes are in file time, so both halves keep their share
   // drop it to the right of the first half, sliding down past anything already there
   const boxes = graph.nodes.map((o) => {
     const el = nodeEls.get(o.id);
@@ -731,6 +778,7 @@ async function playNode(id, at = null) {
   ctx().resume();
   const used = new Set(graph.nodes.filter((n) => n.type === 'audio').map((n) => n.asset));
   await Promise.all([...used].map(loadAsset));
+  await Promise.all(graph.nodes.filter((n) => n.strokes?.length).map((n) => ensureProcessed(n).catch(() => {})));
   if (!nodeById(id)) return;
   engine.play(id, at);
   kick();
@@ -911,6 +959,7 @@ graphEl.addEventListener('drop', (e) => {
 
 // keyboard
 window.addEventListener('keydown', (e) => {
+  if (spectrum.isOpen) return spectrum.key(e); // the editor covers everything else
   const typing = e.target.closest?.('input, textarea');
   if (typing) return; // text fields keep their own undo and arrow keys
   const mod = e.ctrlKey || e.metaKey;
@@ -981,7 +1030,7 @@ function renderDetail() {
     $('#w-name').textContent = nodeName(n);
     $('#w-range').textContent = ready ? rangeText(n) : '';
     $('#w-msg').textContent = ready ? '' : !a ? `File not found: ${n.asset}` : a.state === 'error' ? `Could not decode this file: ${a.error}` : 'Decoding…';
-    for (const id of ['#w-cursor', '#w-prev', '#w-next', '#w-seek', '#w-audition', '#w-vol', '#w-bake', '#w-zin', '#w-zout', '#w-fit']) $(id).disabled = !ready;
+    for (const id of ['#w-cursor', '#w-prev', '#w-next', '#w-seek', '#w-audition', '#w-vol', '#w-bake', '#w-spectrum', '#w-zin', '#w-zout', '#w-fit']) $(id).disabled = !ready;
     syncVolume(n);
     syncTarget(true);
     drawWave();
@@ -1092,7 +1141,7 @@ function moveBoundary(n, which, t, links, writeInput) {
 function refreshAudioNode(n) {
   const el = nodeEls.get(n.id);
   if (!el) return;
-  el.querySelector('.meta').textContent = `${fmt(n.start)} – ${fmt(n.end)}`;
+  el.querySelector('.meta').textContent = metaText(n);
   drawThumb(n, el);
 }
 
@@ -1475,7 +1524,7 @@ const bakeJobs = new Map(); // node id -> 'baking' | { error, sig }
 
 /** Everything the baked file depends on; a different signature means the file is stale. */
 function bakeSig(n) {
-  return [n.asset, n.start, n.end, volumeOf(n)].join('|');
+  return [n.asset, n.start, n.end, volumeOf(n), strokesHash(n.strokes)].join('|');
 }
 
 function bakeFileName(n) {
@@ -1487,6 +1536,7 @@ function bakeFileName(n) {
 async function renderPiece(n) {
   const a = readyAsset(n);
   const sr = a.buffer.sampleRate;
+  if (n.strokes?.length) return { sampleRate: sr, channels: (await ensureProcessed(n)).channels };
   const from = Math.round(n.start * sr), to = Math.round(n.end * sr);
   return { sampleRate: sr, channels: a.chans.map((d) => d.subarray(from, to)) };
 }
@@ -1559,8 +1609,14 @@ async function syncBakes() {
   if (syncing) return scheduleSync();
   syncing = true;
   try {
-    for (const n of [...graph.nodes]) {
-      if (n.type === 'audio' && nodeById(n.id) && bakeStatus(n) === 'stale') await bakeNode(n.id);
+    for (const { id } of [...graph.nodes]) {
+      const n = nodeById(id);
+      if (n?.type !== 'audio' || !readyAsset(n)) continue;
+      const edited = n.strokes?.length > 0;
+      if (edited) await ensureProcessed(n).catch(() => {});
+      const status = bakeStatus(n);
+      // spectrum-edited nodes always have a baked file; others only once they were baked by hand
+      if (status === 'stale' || (status === 'none' && edited)) await bakeNode(id);
     }
   } finally { syncing = false; }
 }
@@ -1577,10 +1633,74 @@ function syncBakeLabel() {
   if (n?.type !== 'audio') return;
   const status = bakeStatus(n);
   const file = graph.baked[n.id]?.file;
-  const text = { none: '', baking: 'baking…', fresh: `baked → ${file}`, stale: 'baked file out of date · updating…', error: `bake failed: ${bakeJobs.get(n.id)?.error}` }[status];
-  if (el.textContent !== text) { el.textContent = text; el.title = text; }
+  // kept short so the toolbar stays on one line; the tooltip has the details
+  const text = { none: '', baking: 'baking…', fresh: 'baked ✓', stale: 'rebaking…', error: 'bake failed' }[status];
+  const tip = { none: '', baking: '', fresh: `Baked to ${file}`, stale: `${file} is out of date and is being rewritten`, error: `Bake failed: ${bakeJobs.get(n.id)?.error}` }[status];
+  if (el.textContent !== text) el.textContent = text;
+  if (el.title !== tip) el.title = tip;
   el.className = status === 'error' ? 'bad' : 'dim';
 }
+
+// --- spectrum editing
+// A node edited in the spectrum editor carries brush strokes (n.strokes). Its sound is the
+// original piece with those strokes applied; that render is cached here and redone when
+// the node's range or strokes change.
+const processed = new Map(); // node id -> { sig, promise, channels, buffer }
+const procSig = (n) => [n.asset, n.start, n.end, strokesHash(n.strokes)].join('|');
+const metaText = (n) => `${fmt(n.start)} – ${fmt(n.end)}${n.strokes?.length ? '  ✎' : ''}`;
+
+function ensureProcessed(n) {
+  const a = readyAsset(n);
+  if (!a || !n.strokes?.length) return Promise.resolve(null);
+  const sig = procSig(n);
+  let p = processed.get(n.id);
+  if (p?.sig === sig) return p.promise;
+  p = { sig, channels: null, buffer: null };
+  p.promise = (async () => {
+    const sr = a.buffer.sampleRate;
+    const channels = await applyMask({ chans: a.chans, sampleRate: sr, start: n.start, end: n.end, strokes: n.strokes });
+    const buffer = ctx().createBuffer(channels.length, Math.max(1, channels[0].length), sr);
+    channels.forEach((d, c) => buffer.copyToChannel(d, c));
+    p.channels = channels;
+    p.buffer = buffer;
+    return p;
+  })();
+  processed.set(n.id, p);
+  return p.promise;
+}
+
+/**
+ * What a node plays: { buffer, base }, where base is the file time of the buffer's first sample.
+ * An edited node plays its rendered piece; while that render is missing or out of date
+ * (it is redone lazily after a resize) the original audio is used instead.
+ */
+function pieceBuffer(node) {
+  const p = processed.get(node.id);
+  if (node.strokes?.length && p?.buffer && p.sig === procSig(node)) return { buffer: p.buffer, base: node.start };
+  const buffer = assets.get(node.asset)?.buffer;
+  return buffer ? { buffer, base: 0 } : null;
+}
+
+const spectrum = createSpectrumEditor({ getCtx: ctx, getOutputGain: () => masterVolume });
+
+$('#w-spectrum').addEventListener('click', async () => {
+  const n = selNode();
+  const a = readyAsset(n);
+  if (!a || spectrum.isOpen) return;
+  stopAudition();
+  const id = n.id;
+  const strokes = await spectrum.open({
+    name: nodeName(n), chans: a.chans, sampleRate: a.buffer.sampleRate,
+    start: n.start, end: n.end, volume: volumeOf(n), strokes: n.strokes ?? [],
+  });
+  const node = nodeById(id);
+  if (!strokes || !node) return;
+  node.strokes = strokes;
+  if (!strokes.length) delete node.mask;
+  refreshAudioNode(node);
+  scheduleSave();          // writes the mask file
+  await bakeNode(id);      // and the edited audio next to it
+});
 
 // --- audition: listen to the selected piece without touching graph playback state
 function stopAudition() {
@@ -1604,14 +1724,15 @@ function toggleAudition() {
   c.resume();
   const from = wave.cursor != null && wave.cursor < n.end ? wave.cursor : n.start;
   if (!(n.end - from > 0)) return;
+  const piece = pieceBuffer(n);
   const src = c.createBufferSource();
-  src.buffer = a.buffer;
+  src.buffer = piece.buffer;
   const gain = c.createGain();
   gain.gain.value = volumeOf(n) * masterVolume;
   src.connect(gain);
   gain.connect(c.destination);
   const mine = (audition = { src, t0: c.currentTime + 0.02, offset: from });
-  src.start(mine.t0, from, n.end - from);
+  src.start(mine.t0, from - piece.base, n.end - from);
   src.onended = () => { if (audition === mine) { audition = null; syncAudition(); kick(); } };
   syncAudition();
   kick();
@@ -1751,6 +1872,7 @@ async function boot() {
   renderAssets();
   try {
     graph = sanitize(await (await fetch('/api/project')).json());
+    await loadMasks();
   } catch { /* start with an empty graph */ }
   applyView();
   history.last = snapshot();

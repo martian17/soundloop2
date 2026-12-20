@@ -31,6 +31,12 @@ The graph autosaves to `.soundloop.json` inside the folder you opened; baked aud
 - **Bake**: *Bake* writes the selected audio node(s) to `soundloop-generated/<file>.<id>.wav`
   inside the folder you opened (16-bit WAV, volume applied). A baked node stays linked to
   its file: change the node and the file is rewritten shortly after.
+- **Spectrum editor**: *Spectrum* opens a spectrogram of the selected node. Paint with the
+  eraser to remove sound by time and frequency (Restore paints it back; E / R switch tools,
+  `[` `]` resize the brush, Space previews the result, Ctrl+Z undoes a stroke). *Done* (Esc)
+  saves the strokes to `soundloop-generated/<file>.<id>.mask.json` and bakes the edited audio
+  to `<file>.<id>.wav` beside it. The node keeps pointing at the original file, plays the
+  edited version, and is re-rendered and re-baked shortly after you resize it.
 - **Undo / redo**: Ctrl+Z / Ctrl+Shift+Z.
 - **Play**: ▶ on any node starts a playing front there; ■ on a playing node removes its
   front. **Pause** freezes every front, **Reset** stops everything and resets counters

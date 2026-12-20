@@ -70,7 +70,7 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
   let pausedAt = 0;          // audio-clock time at which playback was frozen
   let events = [];           // { time, node, from, hops, parent, at } — only lives within one tick
   // A front waiting in a wait node is a voice too, just a silent one ({ silent: true }, no buffer).
-  const voices = new Set();  // { node, t0, t1, dur, offset, buffer, vol, src, gain, continued, parent }
+  const voices = new Set();  // { node, t0, t1, dur, offset, base, buffer, vol, src, gain, continued, parent }
   const FAILED = Symbol('script could not run'); // its error is already on the node
   let flashes = [];          // { node, port, time } — branch decisions, for the UI
   const rt = new Map();      // node id -> runtime state
@@ -123,8 +123,9 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
     src.buffer = v.buffer;
     src.connect(gain);
     v.gain = gain;
-    if (v.t0 >= t) src.start(v.t0, v.offset, v.dur); // exact length, so consecutive pieces join seamlessly
-    else src.start(t, v.offset + (t - v.t0), v.t1 - t);
+    // v.offset is a position in the file; v.base is where in the file this buffer begins
+    if (v.t0 >= t) src.start(v.t0, v.offset - v.base, v.dur); // exact length, so consecutive pieces join seamlessly
+    else src.start(t, v.offset - v.base + (t - v.t0), v.t1 - t);
     v.src = src;
   }
 
@@ -243,19 +244,22 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
     if (ev.hops > MAX_HOPS) return fail(node.id, 'Loop with no audio in it — this path was stopped');
 
     if (node.type === 'audio') {
-      const buf = getBuffer(node.asset);
-      if (!buf) {
+      // { buffer, base }: the audio to play and the file time its first sample corresponds to
+      // (0 for the original file; a node's start when the buffer is its edited piece)
+      const source = getBuffer(node);
+      if (!source) {
         fail(node.id, 'Audio unavailable — skipped');
         return follow(node.id, 'out', ev.time, ev.hops + 1, ev.parent);
       }
-      const end = Math.min(node.end ?? buf.duration, buf.duration);
-      const first = Math.max(0, Number(node.start) || 0);
+      const { buffer: buf, base } = source;
+      const end = Math.min(node.end ?? Infinity, base + buf.duration);
+      const first = Math.max(base, Number(node.start) || 0);
       const start = ev.at == null ? first : Math.min(Math.max(ev.at, first), end);
       const dur = end - start;
       if (!(dur > MIN_DURATION)) return follow(node.id, 'out', ev.time, ev.hops + 1, ev.parent);
       if (voices.size >= MAX_VOICES) { warning = `Voice limit (${MAX_VOICES}) reached — extra paths were dropped`; return; }
       const t = Math.max(ev.time, now());
-      const voice = { node: node.id, t0: t, t1: t + dur, dur, offset: start, buffer: buf, vol: volumeOf(node), gain: null, src: null, continued: false, parent: ev.parent ?? null };
+      const voice = { node: node.id, t0: t, t1: t + dur, dur, offset: start, base, buffer: buf, vol: volumeOf(node), gain: null, src: null, continued: false, parent: ev.parent ?? null };
       voices.add(voice);
       arm(voice);
       return;
@@ -361,8 +365,8 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
       let v = null;
       for (const x of voices) if (x.node === nodeId && x.t0 <= t && t < x.t1 && (!v || x.t0 > v.t0)) v = x;
       if (!node || node.type !== 'audio' || !v || v.silent) return false;
-      const end = Math.min(node.end ?? v.buffer.duration, v.buffer.duration);
-      const first = Math.max(0, Number(node.start) || 0);
+      const end = Math.min(node.end ?? Infinity, v.base + v.buffer.duration);
+      const first = Math.max(v.base, Number(node.start) || 0);
       const pos = Math.min(Math.max(Number(position) || 0, first), end);
       for (const c of [...voices]) if (c.parent === v && c.t0 > t) kill(c); // follow-ups get re-queued
       v.offset = pos;
