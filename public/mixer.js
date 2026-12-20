@@ -12,7 +12,11 @@ const GAIN_TOP = 10 ** (DB_TOP / 20);
 const METER_TOP = 12, METER_FLOOR = -60; // range of the meters, dB
 const FALL = 40;                         // how fast a meter falls back, dB per second
 const HOLD_MS = 1500;                    // how long a peak line stays before it falls
-const GREEN = '#2fe39a', GREEN_HOLD = '#7dffc9', RED = '#ff3b24';
+const RED = '#ff3b24';                   // above 0 dB
+const HOLD = '#b5dbf8';                  // peak-hold line
+// The lit part of a meter uses the app's own accent colour (the blue of audio nodes and waveforms).
+let accent = null;
+const lit = () => (accent ??= getComputedStyle(document.documentElement).getPropertyValue('--audio').trim() || '#4a9be0');
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 export const gainToDb = (g) => (g > 0 ? 20 * Math.log10(g) : -Infinity);
@@ -117,13 +121,13 @@ export function createMixer({ root, getStrips, getLevels }) {
       const lv = m.shown[c];
       if (lv > METER_FLOOR) {
         const top = yOf(lv);
-        g.fillStyle = GREEN;
+        g.fillStyle = lit();
         g.fillRect(x, Math.max(top, zero), barW, bottom - Math.max(top, zero));
         if (top < zero) { g.fillStyle = RED; g.fillRect(x, top, barW, zero - top); }
       }
       const hold = m.hold[c];
       if (hold > METER_FLOOR) {
-        g.fillStyle = hold > 0 ? RED : GREEN_HOLD;
+        g.fillStyle = hold > 0 ? RED : HOLD;
         g.fillRect(x, Math.round(yOf(hold)) - 1, barW, 2);
       }
     });
