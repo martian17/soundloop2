@@ -1,4 +1,4 @@
-import { createEngine, compileScript, nodeName, volumeOf, panOf, leakOf, channelVolumes, channelGains, channelMuted, channelLinks, isScripted, isWait } from './engine.js';
+import { createEngine, compileScript, nodeName, volumeOf, channelVolumes, channelGains, channelMuted, channelLinks, channelPans, channelLayout, isScripted, isWait } from './engine.js';
 import { createMixer } from './mixer.js';
 import { createSpectrumEditor, applyMask, strokesHash, cleanStrokes } from './spectrum.js';
 
@@ -1501,10 +1501,10 @@ function drawWave() {
 }
 
 // --- mixer: master strip plus one strip per selected audio node
-// Node settings (channel volumes and mutes, couplings, leak, pan, mute, solo) live on the nodes
+// Node settings (channel volumes, mutes and pans, couplings, mute, solo) live on the nodes
 // and so are saved and undoable; the master strip belongs to this browser, not to the project.
 const MASTER_KEY = 'soundloop.mixer';
-const MIX_KEYS = ['volume', 'chMute', 'unlink', 'leak', 'pan', 'mute', 'solo'];
+const MIX_KEYS = ['volume', 'chMute', 'unlink', 'pan', 'mute', 'solo', 'leak']; // leak: only in files of an earlier version
 
 /** Copy the mixer settings of `raw` onto `o`, keeping only valid, non-default values. */
 function cleanMix(o, raw, { solo = true } = {}) {
@@ -1516,8 +1516,11 @@ function cleanMix(o, raw, { solo = true } = {}) {
     else if (v[0] !== 1) o.volume = v[0];
   } else if (raw?.volume != null && volumeOf(raw) !== 1) o.volume = Math.round(volumeOf(raw) * 1e5) / 1e5;
   for (const key of ['chMute', 'unlink']) if (indices(raw?.[key]).length) o[key] = indices(raw[key]);
-  if (leakOf(raw)) o.leak = leakOf(raw);
-  if (panOf(raw)) o.pan = panOf(raw);
+  // pan: one entry per channel, null where the channel sits in its usual place
+  // (the single pan value of an earlier version has no per-channel meaning and is dropped)
+  if (Array.isArray(raw?.pan) && raw.pan.some(Number.isFinite)) {
+    o.pan = raw.pan.slice(0, 64).map((p) => (Number.isFinite(p) ? Math.round(Math.min(1, Math.max(-1, p)) * 100) / 100 : null));
+  }
   if (raw?.mute === true) o.mute = true;
   if (solo && raw?.solo === true) o.solo = true;
   return o;
@@ -1594,15 +1597,20 @@ function masterChanged() {
 
 /** The part of a strip descriptor that reads and writes mixer settings kept on `o`. */
 function stripControls(o, count, changed) {
+  const defaults = channelLayout(count).map((d) => d.pan);
   return {
     state: () => ({
       gains: channelVolumes(o, count),
       chMute: Array.from({ length: count }, (_, c) => channelMuted(o, c)),
       links: channelLinks(o, count),
-      pan: panOf(o), leak: leakOf(o), mute: !!o.mute, solo: !!o.solo,
+      pans: channelPans(o, count), panDefaults: defaults,
+      mute: !!o.mute, solo: !!o.solo,
     }),
     set(patch) {
-      cleanMix(o, { ...o, ...(patch.gains ? { volume: patch.gains } : {}), ...('pan' in patch ? { pan: patch.pan } : {}), ...('leak' in patch ? { leak: patch.leak } : {}) });
+      const next = { ...o };
+      if (patch.gains) next.volume = patch.gains;
+      if (patch.pans) next.pan = patch.pans.map((p, c) => (p === defaults[c] ? null : p)); // only what was moved is stored
+      cleanMix(o, next);
       changed(!!patch.gains);
     },
     toggleChannelMute(c) { toggleIndex(o, 'chMute', c); changed(true); },
@@ -1814,7 +1822,7 @@ $('#w-spectrum').addEventListener('click', async () => {
   const strokes = await spectrum.open({
     name: nodeName(n), chans: a.chans, sampleRate: a.buffer.sampleRate,
     start: n.start, end: n.end, strokes: n.strokes ?? [],
-    getOutput: () => engine.previewInput(id, a.chans.length), // the node's own channel volumes, leak and pan
+    getOutput: () => engine.previewInput(id, a.chans.length), // the node's own channel volumes and pans
   });
   const node = nodeById(id);
   if (!strokes || !node) return;
@@ -1850,7 +1858,7 @@ function toggleAudition() {
   const piece = pieceBuffer(n);
   const src = c.createBufferSource();
   src.buffer = piece.buffer;
-  // through a strip with the node's channel volumes, leak and pan (but not its mute or solo), then the master
+  // through a strip with the node's channel volumes and pans (but not its mute or solo), then the master
   src.connect(engine.previewInput(n.id, piece.buffer.numberOfChannels));
   const mine = (audition = { src, t0: c.currentTime + 0.02, offset: from });
   src.start(mine.t0, from - piece.base, n.end - from);

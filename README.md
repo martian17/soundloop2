@@ -40,20 +40,22 @@ The graph autosaves to `.soundloop.json` inside the folder you opened; baked aud
   - *Meters*: peak level with a hold line, per channel after its fader (on the master: what
     leaves the app). The number on top is the highest peak so far and turns red above 0 dB;
     click a meter to clear it.
-  - *Pan knob*: drag, wheel, double-click to centre.
-  - *Leak knob*: sends the left side to the right speaker as well, and the right to the
-    left. At 100% both speakers play everything, so with the right channel muted you hear
-    the left channel on both sides. The level is compensated (-3 dB at 100%) so that
-    opening the leak does not make things louder.
+  - *Pan knobs*: one above each fader, placing that channel between the left and right
+    speaker. By default the left channel is hard left and the right channel hard right, so
+    the file plays as it is. Turn the left channel to the centre and it plays on both
+    speakers; cross the two and the sides are swapped. Drag, wheel, double-click to put a
+    channel back in its usual place. The pan law is equal power: a channel in the centre
+    is 3 dB down on each speaker, so it sounds as loud as it does on one side.
   - *M / S*: mute and solo the whole node. Ctrl+click clears it on every node,
     Ctrl+Alt+click leaves it on this node only. A muted node keeps playing through the
     graph, silently. Muted and soloed nodes are marked on the graph.
-  - Files that are not stereo are mixed down to two speakers: centre and surround channels
-    at -3 dB, the LFE channel left out.
+  - Files that are not stereo start from the standard mix-down to two speakers: centre in
+    the middle, surrounds at -3 dB on their sides, the LFE channel left out, and a mono
+    file at full level on both speakers. Their pan knobs start in those places.
   - Node settings are saved with the project and can be undone; the master strip is
     remembered by the browser.
 - **Bake**: *Bake* writes the selected audio node(s) to `soundloop-generated/<file>.<id>.wav`
-  inside the folder you opened (16-bit WAV, channel volumes and channel mutes applied; leak, pan, mute and solo are not). A baked node stays linked to
+  inside the folder you opened (16-bit WAV, channel volumes and channel mutes applied; pans, mute and solo are not). A baked node stays linked to
   its file: change the node and the file is rewritten shortly after.
 - **Spectrum editor**: *Spectrum* opens a spectrogram of the selected node. Paint with the
   eraser to remove sound by time and frequency (Restore paints it back; E / R switch tools,

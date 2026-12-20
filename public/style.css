@@ -334,9 +334,9 @@ input.vol::-moz-range-thumb {
   flex: none;
   display: grid;
   grid-template-columns: auto 26px;
-  grid-template-rows: 36px minmax(0, 1fr) 17px;
+  grid-template-rows: minmax(0, 1fr) 17px;
   column-gap: 4px;
-  padding: 3px 5px 2px 6px;
+  padding: 4px 5px 2px 6px;
   background: var(--panel);
   border-right: 1px solid #222;
   box-shadow: inset 1px 0 0 #3a3a3a;
@@ -344,25 +344,23 @@ input.vol::-moz-range-thumb {
 }
 .strip:first-child { box-shadow: none; }
 
-/* pan and leak knobs */
-.strip .knobs { grid-column: 1 / -1; display: flex; justify-content: space-evenly; gap: 4px; }
-.strip .kn { display: flex; flex-direction: column; align-items: center; min-width: 44px; cursor: ns-resize; touch-action: none; }
+/* a pan knob at the head of every channel */
+.strip .kn { flex: none; height: 37px; padding-top: 3px; display: flex; flex-direction: column; align-items: center; cursor: ns-resize; touch-action: none; }
 .strip .knob {
-  position: relative; width: 20px; height: 20px; border-radius: 50%;
+  position: relative; width: 19px; height: 19px; border-radius: 50%;
   background: radial-gradient(circle at 40% 30%, #50565b, #3a4045 60%, #2c3033);
   border: 1px solid #1b1b1b; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
   transform: rotate(var(--rot, 0deg));
 }
 .strip .knob i { position: absolute; left: 50%; top: 1px; width: 2px; height: 8px; margin-left: -1px; background: var(--audio); border-radius: 1px; }
-.strip .leak:not(.active) .knob i { background: #8a8f93; }
-.strip .kv { font-size: 10px; line-height: 13px; color: #b9b9b9; white-space: nowrap; }
-.strip .leak:not(.active) .kv { color: #838383; }
+.strip .kv { font-size: 9px; line-height: 13px; color: #9b9b9b; white-space: nowrap; }
+.strip .kn.moved .kv { color: #e2e2e2; }
 
 /* the well: one column per channel, a dB scale, and the coupling buttons between the columns */
 .strip .well { position: relative; padding: 0 2px; background: #242424; border: 1px solid #151515; border-radius: 5px; box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.6); }
 .strip .chs { display: flex; height: 100%; }
 .strip .ch { width: var(--col); display: flex; flex-direction: column; min-height: 0; }
-.strip .ch.scalecol { width: 20px; padding-top: 15px; padding-bottom: 36px; }
+.strip .ch.scalecol { width: 20px; padding-top: 52px; padding-bottom: 36px; }
 .strip .dbv {
   width: 100%; height: 15px; padding: 0; flex: none;
   border: 0; border-radius: 0; background: transparent; color: #cfcfcf;

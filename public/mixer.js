@@ -1,12 +1,13 @@
-// Mixer strips in the manner of a DAW mixer: one dB fader and one meter per channel, coupling
-// buttons between neighbouring faders, channel mutes, pan and leak knobs, and mute / solo.
+// Mixer strips in the manner of a DAW mixer: for every channel a pan knob, a dB fader, a meter
+// and a mute; coupling buttons between neighbouring faders; and mute / solo for the strip.
 //
 // The mixer knows nothing about the graph. It is given strip descriptors:
 //   { id, name, title, master,
 //     channels: ['L', 'R', …]       one fader per entry
 //     state():  { gains: [gain factor per channel], chMute: [bool per channel],
-//                 links: [bool per neighbouring pair], pan (-1..1), leak (0..1), mute, solo, silenced },
-//     set(patch)                    patch holds any of: gains (the whole array), pan, leak
+//                 links: [bool per neighbouring pair], pans: [-1..1 per channel],
+//                 panDefaults: [where each channel sits when its knob is reset], mute, solo, silenced },
+//     set(patch)                    patch holds gains and/or pans (always the whole array)
 //     toggleChannelMute(c), toggleLink(i),
 //     flag(key, mode)               key: 'mute' | 'solo'; mode: 'toggle' | 'clear' (all strips) | 'only' (just this one) }
 
@@ -70,6 +71,7 @@ function stripHtml(strip) {
   const many = strip.channels.length > 1;
   const channel = (name, c) => `
       <div class="ch" data-ch="${c}">
+        <div class="kn" title="Pan${many ? ` of channel ${esc(name)}` : ''}: where it sits between the left and right speaker. Drag or use the wheel; double-click to put it back in its usual place; hold Ctrl for fine steps."><div class="knob"><i></i></div><span class="kv"></span></div>
         <input class="dbv" type="text" spellcheck="false" autocomplete="off" title="Volume${many ? ` of channel ${esc(name)}` : ''} in dB. Type a value (or -inf) and press Enter.">
         <div class="lane">
           <canvas class="meter" title="Peak level${strip.master ? ' at the output' : ' after the fader'}. The number is the highest peak so far; click to clear it."></canvas>
@@ -79,10 +81,6 @@ function stripHtml(strip) {
       </div>`;
   const link = (c) => `<button class="link" data-link="${c}" style="--at:${c + 1}"></button>`;
   return `
-  <div class="knobs">
-    <div class="kn pan" title="Pan. Drag or use the wheel; double-click to centre; hold Ctrl for fine steps."><div class="knob"><i></i></div><span class="kv"></span></div>
-    <div class="kn leak" title="Leak: how much of the left side also plays on the right, and the right on the left. At 100% both speakers play everything, so a side whose channel is muted still sounds. Double-click for 0%."><div class="knob"><i></i></div><span class="kv"></span></div>
-  </div>
   <div class="well">
     <div class="chs">${strip.channels.map(channel).join('')}
       <div class="ch scalecol"><div class="lane"><canvas class="scale"></canvas></div></div>
@@ -121,6 +119,9 @@ export function createMixer({ root, getStrips, getLevels }) {
   function sync(el, strip) {
     const s = strip.state();
     el.querySelectorAll('.ch[data-ch]').forEach((ch, c) => {
+      ch.querySelector('.knob').style.setProperty('--rot', `${(s.pans[c] * 135).toFixed(1)}deg`);
+      ch.querySelector('.kv').textContent = fmtPan(s.pans[c]);
+      ch.querySelector('.kn').classList.toggle('moved', s.pans[c] !== s.panDefaults[c]);
       ch.querySelector('.fader').style.setProperty('--pos', gainToPos(s.gains[c]).toFixed(4));
       const dbv = ch.querySelector('.dbv');
       if (document.activeElement !== dbv) dbv.value = fmtDb(gainToDb(s.gains[c]));
@@ -134,12 +135,6 @@ export function createMixer({ root, getStrips, getLevels }) {
         ? `Volumes of ${strip.channels[i]} and ${strip.channels[i + 1]} are coupled: the faders move together. Click to adjust them separately.`
         : `Volumes of ${strip.channels[i]} and ${strip.channels[i + 1]} are separate. Click to couple them again (their difference is kept).`;
     });
-    const pan = el.querySelector('.pan'), leak = el.querySelector('.leak');
-    pan.querySelector('.knob').style.setProperty('--rot', `${(s.pan * 135).toFixed(1)}deg`);
-    pan.querySelector('.kv').textContent = fmtPan(s.pan);
-    leak.querySelector('.knob').style.setProperty('--rot', `${(s.leak * 270 - 135).toFixed(1)}deg`);
-    leak.querySelector('.kv').textContent = `leak ${Math.round(s.leak * 100)}%`;
-    leak.classList.toggle('active', s.leak > 0);
     el.querySelector('.m').classList.toggle('on', !!s.mute);
     el.querySelector('.s')?.classList.toggle('on', !!s.solo);
     el.classList.toggle('silenced', !!s.silenced);
@@ -296,6 +291,13 @@ export function createMixer({ root, getStrips, getLevels }) {
     if (s.gains[c] !== gain) strip.set({ gains: s.gains.map((g, i) => (i === c ? gain : g)) });
   }
 
+  /** Pans are never coupled: each channel is placed on its own. */
+  function setPan(strip, c, pan) {
+    const pans = strip.state().pans.slice();
+    pans[c] = tidyPan(pan);
+    strip.set({ pans });
+  }
+
   /** Relative drag: the control moves with the pointer from where it is, it never jumps to the click. */
   function drag(e, hit, step) {
     e.preventDefault();
@@ -327,12 +329,11 @@ export function createMixer({ root, getStrips, getLevels }) {
     }
     t = target(e, '.kn');
     if (t) {
-      const { strip, hit } = t;
-      const key = hit.classList.contains('leak') ? 'leak' : 'pan';
-      let v = strip.state()[key];
+      const { strip, hit, c } = t;
+      let v = strip.state().pans[c];
       return drag(e, hit, (dx, dy, fine) => {
-        v = clamp(v + ((dx + dy) / 120) * fine, key === 'pan' ? -1 : 0, 1);
-        strip.set({ [key]: tidyPan(v) });
+        v = clamp(v + ((dx + dy) / 120) * fine, -1, 1);
+        setPan(strip, c, v);
       });
     }
   });
@@ -345,7 +346,7 @@ export function createMixer({ root, getStrips, getLevels }) {
       return t.strip.set({ gains: s.gains.map((g, i) => (i >= a && i <= b ? 1 : g)) });
     }
     t = target(e, '.kn');
-    if (t) t.strip.set(t.hit.classList.contains('leak') ? { leak: 0 } : { pan: 0 });
+    if (t) setPan(t.strip, t.c, t.strip.state().panDefaults[t.c]); // back to the channel's usual place
   });
 
   root.addEventListener('wheel', (e) => {
@@ -354,8 +355,7 @@ export function createMixer({ root, getStrips, getLevels }) {
     let t = target(e, '.kn');
     if (t) {
       e.preventDefault();
-      const key = t.hit.classList.contains('leak') ? 'leak' : 'pan';
-      return t.strip.set({ [key]: tidyPan(clamp(t.strip.state()[key] + dir * 0.05 * fine, key === 'pan' ? -1 : 0, 1)) });
+      return setPan(t.strip, t.c, t.strip.state().pans[t.c] + dir * 0.05 * fine);
     }
     t = target(e, '.ch[data-ch]');
     if (t) {
