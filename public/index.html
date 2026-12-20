@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>soundloop</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <span class="brand">soundloop</span>
+    <span id="dir" class="dim"></span>
+    <span class="spacer"></span>
+    <span id="warning"></span>
+    <span id="status" class="dim">Idle</span>
+    <span id="save" class="dim"></span>
+    <button id="undo" title="Undo (Ctrl+Z)" disabled>↶</button>
+    <button id="redo" title="Redo (Ctrl+Shift+Z)" disabled>↷</button>
+    <button id="pause" title="Pause or resume every playing front" disabled>⏸ Pause</button>
+    <button id="reset" title="Stop all playback and reset counters and class scripts">⟲ Reset</button>
+  </header>
+
+  <aside id="left">
+    <section id="assets">
+      <h2>Assets</h2>
+      <ul id="asset-list"></ul>
+    </section>
+    <section id="palette">
+      <h2>Branch nodes</h2>
+      <ul>
+        <li draggable="true" data-type="counter" class="counter"><span class="ico">#</span><span class="name">Counter</span><span class="dur">repeat N times</span></li>
+        <li draggable="true" data-type="prob" class="prob"><span class="ico">%</span><span class="name">Random</span><span class="dur">weighted</span></li>
+        <li draggable="true" data-type="script" class="script"><span class="ico">ƒ</span><span class="name">Script</span><span class="dur">custom JS</span></li>
+      </ul>
+    </section>
+  </aside>
+
+  <main id="graph">
+    <div id="world">
+      <svg id="edges" width="1" height="1"></svg>
+      <div id="nodes"></div>
+    </div>
+    <div id="graph-hint">Drag an asset here to create an audio node</div>
+    <div id="graph-help" class="dim">drag background to pan · wheel to zoom · drag from a ● to connect · Shift+click selects several · Ctrl+C / Ctrl+V copy and paste · Delete removes the selection</div>
+  </main>
+
+  <footer id="detail">
+    <section id="d-text">
+      <div id="d-help">
+        <p><b>Build a graph.</b> Drag assets or branch nodes from the left onto the canvas. Drag from a node's right-hand circle to another node to set what plays next. Several lines from one circle play together; a line back to an earlier node makes a loop.</p>
+        <p><b>Cut audio.</b> Select an audio node to see its waveform here, pick a position and split it into two connected nodes. Drag the green start/end handles to move a cut afterwards (both halves of a split move together; hold Alt to move one alone), or nudge with ← → (Shift: 10 ms, Ctrl: one sample). Triangles at the bottom mark cuts of other nodes from the same file: click a handle (or set the cursor), then click a triangle to move it exactly onto that cut.</p>
+        <p><b>Play.</b> Press ▶ on any node to start a playing front there; ■ on a playing node removes its front. With an audio node selected, click the time ruler above the waveform to jump its front to that position (or start one there). Pause freezes every front; Reset stops everything and resets counters and class scripts.</p>
+      </div>
+      <p id="d-note" hidden></p>
+    </section>
+
+    <section id="d-wave" hidden>
+      <div class="bar">
+        <strong id="w-name"></strong>
+        <span id="w-range" class="dim"></span>
+        <span class="spacer"></span>
+        <label for="w-cursor" id="w-target">Split at</label>
+        <button id="w-prev" class="nudge" title="Nudge earlier by 1 ms (Shift: 10 ms, Ctrl: one sample). Key: ←">‹</button>
+        <input id="w-cursor" type="text" size="11" placeholder="m:ss.mmm" autocomplete="off" title="Time of the split cursor, or of the start/end handle you last touched (m:ss.mmm or seconds)">
+        <button id="w-next" class="nudge" title="Nudge later by 1 ms (Shift: 10 ms, Ctrl: one sample). Key: →">›</button>
+        <button id="w-split" disabled>✂ Split</button>
+        <button id="w-seek" title="Move this node's playing front to the marked position, or start one there. Clicking the time ruler does the same.">⏵ Play from here</button>
+        <button id="w-audition" title="Preview from the marked position without affecting graph playback (Space)">▶ Listen</button>
+        <span class="sep"></span>
+        <button id="w-zout" title="Zoom out">−</button>
+        <button id="w-zin" title="Zoom in">+</button>
+        <button id="w-fit" title="Show the whole piece">Fit</button>
+      </div>
+      <div id="w-wrap">
+        <canvas id="w-canvas"></canvas>
+        <div id="w-msg" class="dim"></div>
+      </div>
+    </section>
+
+    <section id="d-script" hidden>
+      <div class="bar">
+        <strong>Custom branch</strong>
+        <div class="seg">
+          <button data-mode="function" title="Stateless: called every time">Function</button>
+          <button data-mode="class" title="Stateful: built once when playback starts, rebuilt after Reset">Class</button>
+        </div>
+        <span id="s-hint" class="dim"></span>
+        <span class="spacer"></span>
+        <span id="s-status"></span>
+      </div>
+      <textarea id="s-code" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+    </section>
+  </footer>
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

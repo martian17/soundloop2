@@ -1,0 +1,7 @@
+# audio and per-folder project data stay out of the repo
+*.mp3
+*.wav
+.soundloop.json
+.soundloop.json.tmp
+soundloop-generated/
+node_modules/

@@ -1,0 +1,9 @@
+{
+  "name": "soundloop",
+  "version": "0.1.0",
+  "description": "Local node-graph audio remixer for mp3/wav files",
+  "private": true,
+  "bin": { "soundloop": "bin/soundloop.js" },
+  "scripts": { "start": "node bin/soundloop.js" },
+  "engines": { "node": ">=18" }
+}

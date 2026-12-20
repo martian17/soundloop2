@@ -1,0 +1,47 @@
+# soundloop
+
+Local node-graph remixer for `.mp3` / `.wav` files. No dependencies beyond Node 18+.
+
+```sh
+node bin/soundloop.js samples        # or any folder with audio in it
+npm link && soundloop ~/music/stems  # optional: install the `soundloop` command
+```
+
+Options: `--port N` (default 4747), `--no-open` (don't open the browser).
+The graph autosaves to `.soundloop.json` inside the folder you opened.
+
+## Using it
+
+- **Assets** (top left): drag a file onto the canvas to create an audio node.
+- **Connect**: drag from a node's right-hand circle onto another node. Several lines from
+  one circle play at the same time; a line back to an earlier node loops.
+- **Split**: select an audio node, click the waveform (or type a time), press *Split*.
+  Wheel zooms the waveform, Shift+wheel scrolls it, Space auditions from the cursor.
+- **Adjust a cut**: drag the green start/end handles in the waveform, or nudge the last
+  touched handle/cursor with ← → (1 ms; Shift 10 ms; Ctrl one sample), or type a time.
+  The two halves of a split move together; hold Alt while dragging to move one alone.
+  Triangles at the bottom mark the cuts of other nodes from the same file: click a handle
+  (or set the cursor), then a triangle, to move it exactly onto that cut.
+- **Select, copy, paste**: Shift+click adds nodes to the selection (they drag and delete
+  together; Ctrl+A selects all). Ctrl+C / Ctrl+X / Ctrl+V copy, cut and paste; lines
+  between the copied nodes come along. Pasted nodes appear under the pointer.
+- **Undo / redo**: Ctrl+Z / Ctrl+Shift+Z.
+- **Play**: ▶ on any node starts a playing front there; ■ on a playing node removes its
+  front. **Pause** freezes every front, **Reset** stops everything and resets counters
+  and class scripts.
+- **Seek**: with an audio node selected, click the time ruler above the waveform (or
+  *Play from here*) to move its front to that position, or start one there.
+- **Delete** removes the selected node or line.
+
+## Branch nodes
+
+- **Counter** – takes branch 2 until its count is used up, then branch 1. Refills on Reset.
+- **Random** – picks one branch by weight.
+- **Script** – your JavaScript picks the output:
+  - *Function* (stateless): `(sources, destinations) => outputNumber`
+  - *Class* (stateful): constructed once when playback first starts and again only after
+    Reset; `next(sources, destinations)` returns the output number.
+
+  `sources` is the nodes wired into the input (`{ id, type, name, active }`), `destinations`
+  has one entry per output (`{ index, targets }`). If the code throws or returns something
+  that isn't a valid output, output 0 is taken and the error is shown on the node.

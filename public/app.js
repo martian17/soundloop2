@@ -1,0 +1,1524 @@
+import { createEngine, compileScript, nodeName } from './engine.js';
+
+// ---------------------------------------------------------------- helpers
+const $ = (sel, el = document) => el.querySelector(sel);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const uid = () => Math.random().toString(36).slice(2, 10);
+
+function h(tag, attrs = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'text') el.textContent = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  el.append(...kids.filter((k) => k != null));
+  return el;
+}
+function svg(tag, attrs = {}) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  return el;
+}
+
+function fmt(t, digits = 3) {
+  if (t == null || !Number.isFinite(t)) return '–';
+  const p = 10 ** digits;
+  t = Math.round(t * p) / p;
+  const m = Math.floor(t / 60);
+  return `${m}:${(t - m * 60).toFixed(digits).padStart(digits ? digits + 3 : 2, '0')}`;
+}
+function parseTime(text) {
+  const m = /^\s*(?:(\d+):)?(\d+(?:\.\d*)?|\.\d+)\s*$/.exec(text);
+  return m ? Number(m[1] || 0) * 60 + Number(m[2]) : null;
+}
+const fmtSize = (bytes) => (bytes > 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.ceil(bytes / 1e3)} kB`);
+
+// ---------------------------------------------------------------- state
+const DEFAULT_FN = `// Stateless: called every time playback reaches this node.
+//   sources      nodes wired into the input: { id, type, name, active }
+//                (active = the one that just finished)
+//   destinations one entry per output:        { index, targets }
+// Return the number of the output to take.
+function (sources, destinations) {
+  return Math.floor(Math.random() * destinations.length);
+}
+`;
+const DEFAULT_CLS = `// Stateful: built once when playback first starts, rebuilt after Reset.
+// next() is called every time playback reaches this node and
+// returns the number of the output to take.
+class Branch {
+  constructor(sources, destinations) {
+    this.calls = 0;
+  }
+  next(sources, destinations) {
+    return this.calls++ % destinations.length; // round-robin
+  }
+}
+`;
+
+const make = {
+  audio: (asset) => ({ type: 'audio', asset, start: 0, end: null }),
+  counter: () => ({ type: 'counter', count: 3 }),
+  prob: () => ({ type: 'prob', branches: [{ id: uid(), weight: 1 }, { id: uid(), weight: 1 }] }),
+  script: () => ({ type: 'script', mode: 'function', fn: DEFAULT_FN, cls: DEFAULT_CLS, outs: [uid(), uid()] }),
+};
+
+let graph = { nodes: [], edges: [], view: { x: 60, y: 60, k: 1 } };
+let selected = null; // primary selection, shown in the bottom panel: { kind: 'node' | 'edge', id }
+const multi = new Set(); // ids of every selected node (Shift+click adds); includes the primary one
+const waveMemory = new Map(); // node id -> waveform view + cursor, so reselecting a node restores them
+let clipboard = null; // JSON of copied nodes and the lines between them
+let pasteCount = 0;
+let pointerInGraph = null; // last pointer position over the graph (client coords), or null
+const assets = new Map(); // path -> { path, name, size, state, buffer, chans, peaks, promise, error }
+const wave = { t0: 0, t1: 0, cursor: null, target: 'cursor' };
+const RULER = 20; // height of the time ruler above the waveform; clicking it seeks
+const MARKER = 14; // height of the strip at the bottom where other nodes' cut markers sit
+let audition = null; // { src, t0, offset }
+
+let audioCtx = null;
+const ctx = () => (audioCtx ??= new AudioContext());
+
+const graphEl = $('#graph');
+const worldEl = $('#world');
+const edgesEl = $('#edges');
+const nodesEl = $('#nodes');
+const nodeEls = new Map();
+
+const nodeById = (id) => graph.nodes.find((n) => n.id === id);
+const selNode = () => (selected?.kind === 'node' ? nodeById(selected.id) : null);
+
+const engine = createEngine({
+  getCtx: ctx,
+  getGraph: () => graph,
+  getBuffer: (path) => assets.get(path)?.buffer ?? null,
+  onChange: () => kick(),
+});
+
+// ---------------------------------------------------------------- persistence
+// Undo history: snapshots of the graph (not the view). Changes that arrive in quick
+// succession, such as a drag or typing, are folded into one step.
+const history = { undo: [], redo: [], last: null, at: 0 };
+const snapshot = () => JSON.stringify({ nodes: graph.nodes, edges: graph.edges });
+
+function recordHistory() {
+  const cur = snapshot();
+  if (history.last == null) { history.last = cur; return; }
+  if (cur === history.last) return;
+  const t = performance.now();
+  if (t - history.at > 500) {
+    history.undo.push(history.last);
+    if (history.undo.length > 300) history.undo.shift();
+  }
+  history.redo = [];
+  history.last = cur;
+  history.at = t;
+}
+
+function timeTravel(from, to) {
+  if (!from.length) return;
+  to.push(history.last);
+  history.last = from.pop();
+  history.at = 0;
+  const g = JSON.parse(history.last);
+  const gone = graph.nodes.filter((n) => !g.nodes.some((m) => m.id === n.id));
+  graph.nodes = g.nodes;
+  graph.edges = g.edges;
+  for (const n of gone) engine.forget(n.id);
+  for (const n of graph.nodes) { // a snapshot taken while a file was still decoding has no end yet
+    const a = n.type === 'audio' ? assets.get(n.asset) : null;
+    if (a?.state === 'ready' && n.end == null) n.end = a.buffer.duration;
+    else if (a && !a.promise) loadAsset(n.asset);
+  }
+  history.last = snapshot();
+  for (const id of [...multi]) if (!nodeById(id)) multi.delete(id);
+  const alive = selected?.kind === 'node' ? nodeById(selected.id) : graph.edges.some((e) => e.id === selected?.id);
+  if (selected && !alive) selected = multi.size ? { kind: 'node', id: [...multi].at(-1) } : null;
+  stopAudition();
+  const n = selNode();
+  if (n?.type !== 'audio' || n.end == null || !(wave.t1 > wave.t0)) resetWave();
+  else if (wave.cursor != null && !(wave.cursor > n.start && wave.cursor < n.end)) wave.cursor = null;
+  renderNodes();
+  renderEdges();
+  renderDetail();
+  scheduleSave();
+  kick();
+}
+const undo = () => timeTravel(history.undo, history.redo);
+const redo = () => timeTravel(history.redo, history.undo);
+
+let saveTimer = null;
+function scheduleSave() {
+  recordHistory();
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(save, 400);
+}
+async function save() {
+  const el = $('#save');
+  try {
+    const res = await fetch('/api/project', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ version: 1, ...graph }, null, 1),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    el.textContent = 'saved';
+    el.className = 'dim';
+  } catch (e) {
+    el.textContent = 'not saved';
+    el.title = String(e.message || e);
+    el.className = 'bad';
+  }
+}
+
+function sanitize(p) {
+  const g = { nodes: [], edges: [], view: { x: 60, y: 60, k: 1 } };
+  if (!p || typeof p !== 'object') return g;
+  for (const raw of Array.isArray(p.nodes) ? p.nodes : []) {
+    if (!raw || typeof raw.id !== 'string' || !make[raw.type]) continue;
+    const n = { ...make[raw.type](String(raw.asset ?? '')), ...raw, x: Number(raw.x) || 0, y: Number(raw.y) || 0 };
+    if (n.type === 'prob') {
+      n.branches = (Array.isArray(raw.branches) ? raw.branches : [])
+        .filter((b) => b && typeof b.id === 'string')
+        .map((b) => ({ id: b.id, weight: Number(b.weight) || 0 }));
+    }
+    if (n.type === 'script') {
+      n.outs = (Array.isArray(raw.outs) ? raw.outs : []).filter((o) => typeof o === 'string');
+      n.mode = raw.mode === 'class' ? 'class' : 'function';
+      n.fn = String(n.fn ?? '');
+      n.cls = String(n.cls ?? '');
+    }
+    if (n.type === 'audio') {
+      n.start = Math.max(0, Number(raw.start) || 0);
+      n.end = Number.isFinite(raw.end) ? raw.end : null;
+    }
+    g.nodes.push(n);
+  }
+  const ids = new Set(g.nodes.map((n) => n.id));
+  for (const e of Array.isArray(p.edges) ? p.edges : []) {
+    if (e && ids.has(e.from) && ids.has(e.to) && typeof e.port === 'string') {
+      g.edges.push({ id: typeof e.id === 'string' ? e.id : uid(), from: e.from, port: e.port, to: e.to });
+    }
+  }
+  const v = p.view || {};
+  if ([v.x, v.y, v.k].every(Number.isFinite)) g.view = { x: v.x, y: v.y, k: clamp(v.k, 0.25, 2) };
+  return g;
+}
+
+// ---------------------------------------------------------------- assets
+const BLOCK = 256;
+
+function buildPeaks(buffer) {
+  const n = Math.ceil(buffer.length / BLOCK);
+  const mins = new Float32Array(n).fill(1);
+  const maxs = new Float32Array(n).fill(-1);
+  for (let c = 0; c < buffer.numberOfChannels; c++) {
+    const d = buffer.getChannelData(c);
+    for (let b = 0; b < n; b++) {
+      let lo = mins[b], hi = maxs[b];
+      for (let i = b * BLOCK, end = Math.min(d.length, i + BLOCK); i < end; i++) {
+        const v = d[i];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+      mins[b] = lo;
+      maxs[b] = hi;
+    }
+  }
+  return { mins, maxs };
+}
+
+function loadAsset(path) {
+  const a = assets.get(path);
+  if (!a) return Promise.resolve(null);
+  if (a.promise) return a.promise;
+  a.state = 'loading';
+  renderAssets();
+  a.promise = (async () => {
+    try {
+      const res = await fetch('/audio/' + path.split('/').map(encodeURIComponent).join('/'));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      a.buffer = await ctx().decodeAudioData(await res.arrayBuffer());
+      a.chans = Array.from({ length: a.buffer.numberOfChannels }, (_, c) => a.buffer.getChannelData(c));
+      a.peaks = buildPeaks(a.buffer);
+      a.state = 'ready';
+    } catch (e) {
+      a.state = 'error';
+      a.error = e?.message || String(e);
+    }
+    if (a.state === 'ready') {
+      for (const n of graph.nodes) {
+        if (n.type !== 'audio' || n.asset !== path) continue;
+        n.end = Math.min(n.end ?? a.buffer.duration, a.buffer.duration);
+        n.start = Math.min(n.start, n.end);
+      }
+      history.last = snapshot();
+    }
+    renderAssets();
+    renderNodes();
+    renderEdges();
+    if (selNode()?.asset === path) { resetWave(); renderDetail(); }
+    kick();
+    return a;
+  })();
+  return a.promise;
+}
+
+function renderAssets() {
+  const list = $('#asset-list');
+  if (!assets.size) {
+    list.replaceChildren(h('li', { class: 'empty', text: 'No .mp3 or .wav files in this folder.' }));
+    return;
+  }
+  list.replaceChildren(...[...assets.values()].map((a) => h('li', {
+    draggable: 'true',
+    'data-path': a.path,
+    title: a.state === 'error' ? `Could not decode: ${a.error}` : `${a.path} — drag onto the graph`,
+  },
+  h('span', { class: 'ico', text: '♪' }),
+  h('span', { class: 'name', text: a.path }),
+  h('span', {
+    class: 'dur',
+    text: a.state === 'ready' ? fmt(a.buffer.duration, 0) : a.state === 'loading' ? '…' : a.state === 'error' ? '⚠' : fmtSize(a.size),
+  }))));
+}
+
+/** min/max over a sample range, across channels. */
+function peakRange(a, s0, s1) {
+  const len = a.buffer.length;
+  s0 = clamp(Math.floor(s0), 0, len - 1);
+  s1 = clamp(Math.ceil(s1), s0 + 1, len);
+  let lo = 1, hi = -1;
+  if (s1 - s0 >= BLOCK * 2) {
+    const { mins, maxs } = a.peaks;
+    for (let b = Math.floor(s0 / BLOCK), end = Math.ceil(s1 / BLOCK); b < end; b++) {
+      if (mins[b] < lo) lo = mins[b];
+      if (maxs[b] > hi) hi = maxs[b];
+    }
+  } else {
+    for (const d of a.chans) {
+      for (let i = s0; i < s1; i++) {
+        const v = d[i];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+    }
+  }
+  return lo <= hi ? [lo, hi] : [0, 0];
+}
+
+/** Draws a waveform; with `lit` = [from, to] only that time range gets `color`, the rest `dim`. */
+function paintWave(g, a, t0, t1, x, y, w, hgt, color, lit = null, dim = color) {
+  const sr = a.buffer.sampleRate;
+  const mid = y + hgt / 2, amp = (hgt / 2) * 0.94;
+  const spp = ((t1 - t0) * sr) / w;
+  for (let i = 0; i < w; i++) {
+    const tc = t0 + ((i + 0.5) * spp) / sr;
+    g.fillStyle = !lit || (tc >= lit[0] && tc < lit[1]) ? color : dim;
+    const [lo, hi] = peakRange(a, t0 * sr + i * spp, t0 * sr + (i + 1) * spp);
+    const top = mid - hi * amp;
+    g.fillRect(x + i, top, 1, Math.max(1, mid - lo * amp - top));
+  }
+}
+
+function sizeCanvas(cv, w, hgt) {
+  const dpr = window.devicePixelRatio || 1;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(hgt * dpr)) {
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(hgt * dpr);
+  }
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, hgt);
+  return g;
+}
+
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+// ---------------------------------------------------------------- errors shown on nodes
+const compileCache = new Map();
+function staticError(n) {
+  if (n.type === 'audio') {
+    const a = assets.get(n.asset);
+    if (!a) return `File not found: ${n.asset}`;
+    if (a.state === 'error') return `Could not decode: ${a.error}`;
+    return null;
+  }
+  if (n.type !== 'script') return null;
+  const code = n.mode === 'class' ? n.cls : n.fn;
+  const key = `${n.mode}\n${code}`;
+  if (!compileCache.has(key)) {
+    if (compileCache.size > 200) compileCache.clear();
+    compileCache.set(key, compileScript(code, n.mode).error ?? null);
+  }
+  return compileCache.get(key);
+}
+
+// ---------------------------------------------------------------- graph rendering
+function titleOf(n) {
+  if (n.type === 'script') return `Script · ${n.mode}`;
+  return nodeName(n);
+}
+
+function buildNode(n) {
+  const el = h('div', { class: `node ${n.type}${multi.has(n.id) ? ' selected' : ''}`, 'data-id': n.id, style: `left:${n.x}px;top:${n.y}px` });
+  const port = (id) => h('div', { class: 'port out', 'data-port': id, title: 'Drag to another node to connect' });
+  const row = (...kids) => h('div', { class: 'row' }, ...kids);
+  const body = h('div', { class: 'body' });
+
+  el.append(
+    h('div', { class: 'port in' }),
+    h('div', { class: 'head' },
+      h('button', { class: 'play', title: 'Play from this node', text: '▶' }),
+      h('span', { class: 'title', text: titleOf(n), title: n.type === 'audio' ? n.asset : null }),
+      n.type === 'audio' ? h('button', { class: 'stop', title: 'Remove the playing front on this node', text: '■', hidden: true }) : null,
+      h('button', { class: 'del', title: 'Remove node', text: '×' })),
+    body,
+  );
+
+  if (n.type === 'audio') {
+    const a = assets.get(n.asset);
+    const ready = a?.state === 'ready' && n.end != null;
+    body.append(
+      h('div', { class: 'thumb' }, h('canvas'), h('div', { class: 'progress' })),
+      h('div', { class: 'meta', text: ready ? `${fmt(n.start)} – ${fmt(n.end)}` : a?.state === 'error' || !a ? 'unavailable' : 'decoding…' }),
+    );
+    el.append(port('out'));
+  } else if (n.type === 'counter') {
+    body.append(
+      row(h('span', { class: 'label lead', text: 'count' }),
+        h('input', { class: 'num count', type: 'number', min: '0', step: '1', value: String(n.count), title: 'How many times the second branch is taken' })),
+      row(h('span', { class: 'label', text: '1 · when it runs out' }), port('first')),
+      row(h('span', { class: 'left' }), h('span', { class: 'label', text: '2 · while counting' }), port('second')),
+    );
+  } else if (n.type === 'prob') {
+    for (const b of n.branches) {
+      body.append(row(
+        h('span', { class: 'share' }),
+        h('input', { class: 'num weight', type: 'number', min: '0', step: 'any', value: String(b.weight), 'data-branch': b.id, title: 'Weight' }),
+        h('button', { class: 'rm', 'data-port': b.id, title: 'Remove branch', text: '×' }),
+        port(b.id),
+      ));
+    }
+    body.append(h('button', { class: 'add', title: 'Add branch', text: '+' }));
+    updateShares(n, body);
+  } else if (n.type === 'script') {
+    n.outs.forEach((p, i) => body.append(row(
+      h('span', { class: 'label lead', text: `output ${i}` }),
+      h('button', { class: 'rm', 'data-port': p, title: 'Remove output', text: '×' }),
+      port(p),
+    )));
+    body.append(h('button', { class: 'add', title: 'Add output', text: '+' }));
+  }
+  el.append(h('div', { class: 'errline', hidden: true }));
+  return el;
+}
+
+function updateShares(n, root) {
+  const w = n.branches.map((b) => (Number.isFinite(b.weight) && b.weight > 0 ? b.weight : 0));
+  const total = w.reduce((a, b) => a + b, 0);
+  root.querySelectorAll('.share').forEach((el, i) => {
+    el.textContent = `${Math.round((total > 0 ? w[i] / total : 1 / w.length) * 100)}%`;
+  });
+}
+
+function drawThumb(n, el) {
+  const a = assets.get(n.asset);
+  if (a?.state !== 'ready' || n.end == null) return;
+  const cv = el.querySelector('canvas');
+  const w = cv.clientWidth || 178, hgt = cv.clientHeight || 40;
+  paintWave(sizeCanvas(cv, w, hgt), a, n.start, n.end, 0, 0, w, hgt, css('--audio'));
+}
+
+function renderNodes() {
+  nodesEl.replaceChildren();
+  nodeEls.clear();
+  for (const n of graph.nodes) {
+    const el = buildNode(n);
+    nodeEls.set(n.id, el);
+    nodesEl.append(el);
+    if (n.type === 'audio') drawThumb(n, el);
+  }
+  $('#graph-hint').hidden = graph.nodes.length > 0;
+  updateLive();
+}
+
+function applyView() {
+  const { x, y, k } = graph.view;
+  worldEl.style.transform = `translate(${x}px, ${y}px) scale(${k})`;
+}
+
+function toWorld(clientX, clientY) {
+  const r = graphEl.getBoundingClientRect();
+  const { x, y, k } = graph.view;
+  return { x: (clientX - r.left - x) / k, y: (clientY - r.top - y) / k };
+}
+
+function portPos(el) {
+  const r = el.getBoundingClientRect();
+  return toWorld(r.left + r.width / 2, r.top + r.height / 2);
+}
+
+function edgePath(a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  // Forward edges are a plain S-curve; backward ones (loops) swing out and dip underneath.
+  const back = clamp((40 - dx) / 80, 0, 1);
+  const c = Math.max(40, Math.abs(dx) * 0.5) * (1 - back) + Math.min(240, 80 + Math.abs(dx) * 0.3) * back;
+  const lift = 130 * back * clamp(1 - Math.abs(dy) / 160, 0, 1);
+  return `M${a.x},${a.y} C${a.x + c},${a.y + lift} ${b.x - c},${b.y + lift} ${b.x},${b.y}`;
+}
+
+function renderEdges() {
+  const temp = edgesEl.querySelector('path.temp');
+  edgesEl.replaceChildren();
+  for (const e of graph.edges) {
+    const fromEl = nodeEls.get(e.from), toEl = nodeEls.get(e.to);
+    const out = fromEl && [...fromEl.querySelectorAll('.port.out')].find((p) => p.dataset.port === e.port);
+    if (!out || !toEl) continue;
+    const d = edgePath(portPos(out), portPos(toEl.querySelector('.port.in')));
+    const sel = selected?.kind === 'edge' && selected.id === e.id;
+    const g = svg('g', { class: `edge ${nodeById(e.from)?.type ?? ''}${sel ? ' selected' : ''}`, 'data-id': e.id });
+    g.append(svg('path', { class: 'hit', d }), svg('path', { class: 'line', d }));
+    edgesEl.append(g);
+  }
+  if (temp) edgesEl.append(temp);
+}
+
+/** Re-render after a structural change and save. */
+function commit() {
+  renderNodes();
+  renderEdges();
+  scheduleSave();
+  kick();
+}
+
+// ---------------------------------------------------------------- graph editing
+function paintSelection() {
+  for (const [id, el] of nodeEls) el.classList.toggle('selected', multi.has(id));
+  for (const g of edgesEl.querySelectorAll('g.edge')) g.classList.toggle('selected', selected?.kind === 'edge' && selected.id === g.dataset.id);
+}
+
+/**
+ * Select a node or a line (or nothing). With `additive` (Shift+click) a node is added to,
+ * or taken out of, the group of selected nodes instead of replacing it.
+ */
+function select(sel, additive = false) {
+  if (sel?.kind === 'node') {
+    if (additive && multi.has(sel.id) && multi.size > 1) {
+      multi.delete(sel.id);
+      sel = { kind: 'node', id: [...multi].at(-1) };
+    } else if (additive) multi.add(sel.id);
+    else if (!multi.has(sel.id)) { multi.clear(); multi.add(sel.id); }
+    // a plain press on a member of a group keeps the group, so it can be dragged as one
+  } else multi.clear();
+  setPrimary(sel);
+}
+
+/** Replace the whole selection with these nodes. */
+function selectNodes(ids) {
+  multi.clear();
+  for (const id of ids) multi.add(id);
+  setPrimary(ids.length ? { kind: 'node', id: ids.at(-1) } : null);
+}
+
+function setPrimary(sel) {
+  const same = sel?.kind === selected?.kind && sel?.id === selected?.id;
+  if (!same) rememberWave();
+  selected = sel;
+  paintSelection();
+  if (same) return;
+  stopAudition();
+  recallWave();
+  renderDetail();
+  kick();
+}
+
+/** Keep the waveform zoom, scroll position and cursor of the node being left. */
+function rememberWave() {
+  const n = selNode();
+  if (readyAsset(n) && wave.t1 > wave.t0) waveMemory.set(n.id, { ...wave });
+}
+
+function recallWave() {
+  const n = selNode();
+  const m = n && waveMemory.get(n.id);
+  const a = readyAsset(n);
+  // only reuse a remembered view if it still shows part of the piece
+  if (!m || !a || m.t1 > a.buffer.duration + 1e-6 || m.t1 <= n.start || m.t0 >= n.end) return resetWave();
+  Object.assign(wave, m);
+  if (wave.cursor != null && !(wave.cursor > n.start && wave.cursor < n.end)) wave.cursor = null;
+}
+
+function addNode(partial, x, y) {
+  const n = { id: uid(), x: Math.round(x), y: Math.round(y), ...partial };
+  const known = n.type === 'audio' ? assets.get(n.asset) : null;
+  if (known?.state === 'ready') n.end = known.buffer.duration; // file already decoded
+  graph.nodes.push(n);
+  commit();
+  select({ kind: 'node', id: n.id });
+  if (n.type === 'audio') loadAsset(n.asset);
+  return n;
+}
+
+function removeNodes(ids) {
+  const gone = new Set(ids);
+  if (!gone.size) return;
+  graph.nodes = graph.nodes.filter((n) => !gone.has(n.id));
+  graph.edges = graph.edges.filter((e) => !gone.has(e.from) && !gone.has(e.to));
+  for (const id of gone) { engine.forget(id); multi.delete(id); waveMemory.delete(id); }
+  if (selected && (gone.has(selected.id) || !graph.edges.some((e) => e.id === selected.id) && selected.kind === 'edge')) {
+    setPrimary(multi.size ? { kind: 'node', id: [...multi].at(-1) } : null);
+  }
+  commit();
+}
+const removeNode = (id) => removeNodes([id]);
+
+// --- copy / paste
+function copySelection() {
+  const nodes = graph.nodes.filter((n) => multi.has(n.id));
+  if (!nodes.length) return false;
+  // lines are copied only when both of their ends are part of the selection
+  const edges = graph.edges.filter((e) => multi.has(e.from) && multi.has(e.to));
+  clipboard = JSON.stringify({ nodes, edges });
+  pasteCount = 0;
+  return true;
+}
+
+function paste() {
+  if (!clipboard) return;
+  const data = JSON.parse(clipboard);
+  pasteCount++;
+  // under the pointer when it is over the graph, otherwise stepped away from the originals
+  let dx = 30 * pasteCount, dy = 30 * pasteCount;
+  if (pointerInGraph) {
+    const p = toWorld(pointerInGraph.x, pointerInGraph.y);
+    dx = p.x - 20 - Math.min(...data.nodes.map((n) => n.x));
+    dy = p.y - 15 - Math.min(...data.nodes.map((n) => n.y));
+  }
+  const ids = new Map(data.nodes.map((n) => [n.id, uid()]));
+  for (const n of data.nodes) {
+    const copy = { ...n, id: ids.get(n.id), x: Math.round(n.x + dx), y: Math.round(n.y + dy) };
+    const a = copy.type === 'audio' ? assets.get(copy.asset) : null;
+    if (a?.state === 'ready' && copy.end == null) copy.end = a.buffer.duration;
+    graph.nodes.push(copy);
+  }
+  for (const e of data.edges) graph.edges.push({ id: uid(), from: ids.get(e.from), port: e.port, to: ids.get(e.to) });
+  commit();
+  selectNodes([...ids.values()]);
+}
+
+function removeEdge(id) {
+  graph.edges = graph.edges.filter((e) => e.id !== id);
+  if (selected?.id === id) select(null);
+  commit();
+}
+
+function addEdge(from, port, to) {
+  if (graph.edges.some((e) => e.from === from && e.port === port && e.to === to)) return;
+  graph.edges.push({ id: uid(), from, port, to });
+  commit();
+}
+
+function removePort(n, port) {
+  if (n.type === 'prob') n.branches = n.branches.filter((b) => b.id !== port);
+  else if (n.type === 'script') n.outs = n.outs.filter((p) => p !== port);
+  graph.edges = graph.edges.filter((e) => !(e.from === n.id && e.port === port));
+  commit();
+}
+
+function addPort(n) {
+  if (n.type === 'prob') n.branches.push({ id: uid(), weight: 1 });
+  else if (n.type === 'script') n.outs.push(uid());
+  commit();
+}
+
+function splitNode(n, t) {
+  const a = assets.get(n.asset);
+  if (a?.state !== 'ready') return;
+  const sr = a.buffer.sampleRate;
+  t = Math.round(t * sr) / sr; // cut on a sample boundary so the two halves join seamlessly
+  if (!(t > n.start && t < n.end)) return;
+  const b = { id: uid(), type: 'audio', asset: n.asset, start: t, end: n.end, x: n.x + 250, y: n.y };
+  // drop it to the right of the first half, sliding down past anything already there
+  const boxes = graph.nodes.map((o) => {
+    const el = nodeEls.get(o.id);
+    return { x: o.x, y: o.y, w: el?.offsetWidth ?? 200, h: el?.offsetHeight ?? 100 };
+  });
+  const blocked = () => boxes.some((o) => b.x < o.x + o.w + 20 && b.x + 220 > o.x && b.y < o.y + o.h + 16 && b.y + 116 > o.y);
+  while (blocked()) b.y += 24;
+  n.end = t;
+  for (const e of graph.edges) if (e.from === n.id) e.from = b.id; // whatever followed now follows the second half
+  graph.edges.push({ id: uid(), from: n.id, port: 'out', to: b.id });
+  graph.nodes.push(b);
+  commit();
+  resetWave();
+  renderDetail();
+}
+
+/** Start a front on a node; `at` (seconds of the file) starts inside an audio node instead of at its beginning. */
+async function playNode(id, at = null) {
+  ctx().resume();
+  const used = new Set(graph.nodes.filter((n) => n.type === 'audio').map((n) => n.asset));
+  await Promise.all([...used].map(loadAsset));
+  if (!nodeById(id)) return;
+  engine.play(id, at);
+  kick();
+}
+
+/** Move the front on an audio node to a position, or start one there if the node isn't playing. */
+function seekNode(n, t) {
+  if (!engine.seek(n.id, t)) playNode(n.id, t);
+  kick();
+}
+
+// node interactions (delegated)
+nodesEl.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  const el = e.target.closest('.node');
+  const n = el && nodeById(el.dataset.id);
+  if (!n) return;
+  e.stopPropagation();
+  const out = e.target.closest('.port.out');
+  if (out) { e.preventDefault(); return startConnect(n, out); }
+  if (e.target.closest('input, button')) return;
+  select({ kind: 'node', id: n.id }, e.shiftKey);
+  if (multi.has(n.id)) startDrag(n, e);
+});
+
+/** Drag a node; if it is part of a group of selected nodes, the whole group moves. */
+function startDrag(n, e) {
+  const group = graph.nodes.filter((o) => multi.has(o.id)).map((o) => ({ o, x: o.x, y: o.y, el: nodeEls.get(o.id) }));
+  const sx = e.clientX, sy = e.clientY;
+  let moved = false;
+  const move = (ev) => {
+    moved = true;
+    for (const { o, x, y, el } of group) {
+      o.x = Math.round(x + (ev.clientX - sx) / graph.view.k);
+      o.y = Math.round(y + (ev.clientY - sy) / graph.view.k);
+      if (el) { el.style.left = `${o.x}px`; el.style.top = `${o.y}px`; }
+    }
+    renderEdges();
+  };
+  const up = () => {
+    window.removeEventListener('pointermove', move);
+    if (moved) scheduleSave();
+    else if (!e.shiftKey && multi.size > 1) selectNodes([n.id]); // plain click inside a group picks just that node
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up, { once: true });
+}
+
+function startConnect(n, portEl) {
+  const from = portPos(portEl);
+  const temp = svg('path', { class: 'temp' });
+  edgesEl.append(temp);
+  graphEl.classList.add('connecting');
+  const move = (ev) => temp.setAttribute('d', edgePath(from, toWorld(ev.clientX, ev.clientY)));
+  const up = (ev) => {
+    window.removeEventListener('pointermove', move);
+    temp.remove();
+    graphEl.classList.remove('connecting');
+    const target = document.elementFromPoint(ev.clientX, ev.clientY)?.closest?.('.node');
+    if (target && nodeById(target.dataset.id)) addEdge(n.id, portEl.dataset.port, target.dataset.id);
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up, { once: true });
+}
+
+nodesEl.addEventListener('click', (e) => {
+  const btn = e.target.closest('button');
+  const n = btn && nodeById(btn.closest('.node')?.dataset.id);
+  if (!n) return;
+  if (btn.classList.contains('play')) playNode(n.id);
+  else if (btn.classList.contains('stop')) { engine.removeFronts(n.id); kick(); }
+  else if (btn.classList.contains('del')) removeNode(n.id);
+  else if (btn.classList.contains('rm')) removePort(n, btn.dataset.port);
+  else if (btn.classList.contains('add')) addPort(n);
+});
+
+nodesEl.addEventListener('input', (e) => {
+  const el = e.target.closest('.node');
+  const n = el && nodeById(el.dataset.id);
+  if (!n) return;
+  const v = Number(e.target.value);
+  if (e.target.classList.contains('count')) n.count = Number.isFinite(v) ? Math.max(0, Math.floor(v)) : 0;
+  else if (e.target.classList.contains('weight')) {
+    const b = n.branches.find((x) => x.id === e.target.dataset.branch);
+    if (b) b.weight = Number.isFinite(v) && v > 0 ? v : 0;
+    updateShares(n, el);
+  }
+  scheduleSave();
+  kick();
+});
+
+// edges
+edgesEl.addEventListener('pointerdown', (e) => {
+  const g = e.target.closest?.('g.edge');
+  if (!g || e.button !== 0) return;
+  e.stopPropagation();
+  select({ kind: 'edge', id: g.dataset.id });
+});
+edgesEl.addEventListener('dblclick', (e) => {
+  const g = e.target.closest?.('g.edge');
+  if (g) removeEdge(g.dataset.id);
+});
+
+// pan / zoom
+graphEl.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 && e.button !== 1) return;
+  e.preventDefault();
+  document.activeElement?.blur?.();
+  const v = graph.view, sx = e.clientX, sy = e.clientY, ox = v.x, oy = v.y;
+  let moved = false;
+  const move = (ev) => {
+    if (!moved && Math.abs(ev.clientX - sx) + Math.abs(ev.clientY - sy) < 4) return;
+    moved = true;
+    graphEl.classList.add('panning');
+    v.x = ox + ev.clientX - sx;
+    v.y = oy + ev.clientY - sy;
+    applyView();
+  };
+  const up = () => {
+    window.removeEventListener('pointermove', move);
+    graphEl.classList.remove('panning');
+    if (moved) scheduleSave(); else if (e.button === 0) select(null);
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up, { once: true });
+});
+
+graphEl.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const v = graph.view, r = graphEl.getBoundingClientRect();
+  const mx = e.clientX - r.left, my = e.clientY - r.top;
+  const k = clamp(v.k * Math.exp(-e.deltaY * 0.0015), 0.25, 2);
+  v.x = mx - ((mx - v.x) * k) / v.k;
+  v.y = my - ((my - v.y) * k) / v.k;
+  v.k = k;
+  applyView();
+  scheduleSave();
+}, { passive: false });
+
+graphEl.addEventListener('pointermove', (e) => { pointerInGraph = { x: e.clientX, y: e.clientY }; });
+graphEl.addEventListener('pointerleave', () => { pointerInGraph = null; });
+
+// drag & drop from the left column
+const DND = 'application/x-soundloop';
+$('#left').addEventListener('dragstart', (e) => {
+  const li = e.target.closest?.('li[draggable]');
+  if (!li) return;
+  const data = li.dataset.path != null ? { kind: 'asset', path: li.dataset.path } : { kind: 'node', type: li.dataset.type };
+  e.dataTransfer.setData(DND, JSON.stringify(data));
+  e.dataTransfer.effectAllowed = 'copy';
+});
+$('#left').addEventListener('dblclick', (e) => {
+  const li = e.target.closest?.('li[draggable]');
+  if (!li) return;
+  const r = graphEl.getBoundingClientRect();
+  const p = toWorld(r.left + r.width / 2, r.top + r.height / 2);
+  const jitter = (graph.nodes.length % 6) * 24;
+  if (li.dataset.path != null) addNode(make.audio(li.dataset.path), p.x - 100 + jitter, p.y - 45 + jitter);
+  else addNode(make[li.dataset.type](), p.x - 90 + jitter, p.y - 45 + jitter);
+});
+graphEl.addEventListener('dragover', (e) => {
+  if (!e.dataTransfer.types.includes(DND)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+  graphEl.classList.add('drop');
+});
+graphEl.addEventListener('dragleave', () => graphEl.classList.remove('drop'));
+graphEl.addEventListener('drop', (e) => {
+  graphEl.classList.remove('drop');
+  let data;
+  try { data = JSON.parse(e.dataTransfer.getData(DND)); } catch { return; }
+  e.preventDefault();
+  const p = toWorld(e.clientX, e.clientY);
+  if (data.kind === 'asset' && assets.has(data.path)) addNode(make.audio(data.path), p.x - 100, p.y - 20);
+  else if (data.kind === 'node' && make[data.type] && data.type !== 'audio') addNode(make[data.type](), p.x - 90, p.y - 20);
+});
+
+// keyboard
+window.addEventListener('keydown', (e) => {
+  const typing = e.target.closest?.('input, textarea');
+  if (typing) return; // text fields keep their own undo and arrow keys
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && !e.altKey && e.key.toLowerCase() === 'z') { e.preventDefault(); return e.shiftKey ? redo() : undo(); }
+  if (mod && !e.altKey && e.key.toLowerCase() === 'y') { e.preventDefault(); return redo(); }
+  if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && selNode()?.type === 'audio') {
+    e.preventDefault();
+    return nudge(e.key === 'ArrowLeft' ? -1 : 1, e);
+  }
+  if (mod && !e.altKey && !e.shiftKey && e.key.length === 1 && 'cxva'.includes(e.key.toLowerCase())) {
+    const key = e.key.toLowerCase();
+    if (key === 'v') { if (clipboard) { e.preventDefault(); paste(); } return; }
+    if (key === 'a') { e.preventDefault(); return selectNodes(graph.nodes.map((n) => n.id)); }
+    if (String(window.getSelection?.() ?? '') || !copySelection()) return; // let normal text copy through
+    e.preventDefault();
+    if (key === 'x') removeNodes([...multi]);
+    return;
+  }
+  if ((e.key === 'Delete' || e.key === 'Backspace') && selected) {
+    e.preventDefault();
+    if (selected.kind === 'node') removeNodes([...multi]); else removeEdge(selected.id);
+  } else if (e.key === 'Escape') {
+    select(null);
+  } else if (e.key === ' ' && selNode()?.type === 'audio' && !e.target.closest?.('button')) {
+    e.preventDefault();
+    toggleAudition();
+  }
+});
+
+$('#undo').addEventListener('click', undo);
+$('#redo').addEventListener('click', redo);
+
+$('#pause').addEventListener('click', () => {
+  if (engine.stats().paused) engine.resume(); else engine.pause();
+  kick();
+});
+
+$('#reset').addEventListener('click', () => {
+  stopAudition();
+  engine.reset();
+  kick();
+});
+
+// ---------------------------------------------------------------- bottom panel
+const NOTES = {
+  edge: 'Connection selected. Press Delete (or double-click the line) to remove it.',
+  counter: 'Counter branch. Each time playback arrives it takes branch 2 and uses up one count; once the counter has run out it takes branch 1 instead. Typical use: wire branch 2 back to the start of a section to repeat it N times, and branch 1 onward. The counter refills when you press Reset.',
+  prob: 'Random branch. Each time playback arrives one branch is picked at random, in proportion to its weight (the percentages show the resulting odds). Use + to add a branch and × to remove one. If every weight is 0 the branches are treated as equal.',
+};
+
+function renderDetail() {
+  const n = selNode();
+  const mode = n?.type === 'audio' ? 'wave' : n?.type === 'script' ? 'script' : 'text';
+  $('#d-text').hidden = mode !== 'text';
+  $('#d-wave').hidden = mode !== 'wave';
+  $('#d-script').hidden = mode !== 'script';
+
+  if (mode === 'text') {
+    const note = selected?.kind === 'edge' ? NOTES.edge : NOTES[n?.type];
+    $('#d-help').hidden = !!note;
+    $('#d-note').hidden = !note;
+    $('#d-note').textContent = note ?? '';
+  } else if (mode === 'wave') {
+    const a = assets.get(n.asset);
+    const ready = a?.state === 'ready' && n.end != null;
+    $('#w-name').textContent = nodeName(n);
+    $('#w-range').textContent = ready ? rangeText(n) : '';
+    $('#w-msg').textContent = ready ? '' : !a ? `File not found: ${n.asset}` : a.state === 'error' ? `Could not decode this file: ${a.error}` : 'Decoding…';
+    for (const id of ['#w-cursor', '#w-prev', '#w-next', '#w-seek', '#w-audition', '#w-zin', '#w-zout', '#w-fit']) $(id).disabled = !ready;
+    syncTarget(true);
+    drawWave();
+  } else {
+    $('#s-code').value = n.mode === 'class' ? n.cls : n.fn;
+    for (const b of document.querySelectorAll('#d-script .seg button')) b.classList.toggle('on', b.dataset.mode === n.mode);
+    $('#s-hint').textContent = n.mode === 'class'
+      ? 'stateful · constructed when playback first starts, again after Reset · next(sources, destinations) → output number'
+      : 'stateless · (sources, destinations) → output number';
+  }
+}
+
+// --- waveform
+// The panel shows the whole file; the selected node's piece is lit and bounded by a
+// start and an end handle. Three things can be positioned: the split cursor and the
+// two handles. Whichever was touched last is the "target" of the time box and nudges.
+const MIN_PIECE = 0.001; // shortest piece a boundary move may leave, in seconds
+const TARGET_LABEL = { cursor: 'Split at', start: 'Start', end: 'End' };
+
+function readyAsset(n) {
+  const a = n?.type === 'audio' ? assets.get(n.asset) : null;
+  return a?.state === 'ready' && n.end != null ? a : null;
+}
+const rangeText = (n) => `${fmt(n.start)} – ${fmt(n.end)}  (${fmt(n.end - n.start)} long)`;
+
+/** The piece plus a small margin of the surrounding audio on each side. */
+function paddedRange(n, a) {
+  const pad = Math.max((n.end - n.start) * 0.06, 0.1);
+  return [Math.max(0, n.start - pad), Math.min(a.buffer.duration, n.end + pad)];
+}
+
+function fitWave() {
+  const n = selNode();
+  const a = readyAsset(n);
+  if (!a) { wave.t0 = wave.t1 = 0; return; }
+  [wave.t0, wave.t1] = paddedRange(n, a);
+}
+
+/** After a boundary moved: don't leave more than the small margin showing outside the piece. */
+function tightenWave() {
+  const n = selNode();
+  const a = readyAsset(n);
+  if (!a) return;
+  const [lo, hi] = paddedRange(n, a);
+  const t0 = Math.max(wave.t0, lo), t1 = Math.min(wave.t1, hi);
+  if (t1 - t0 > 0.002) { wave.t0 = t0; wave.t1 = t1; } else fitWave();
+  drawWave();
+}
+
+function resetWave() {
+  wave.cursor = null;
+  wave.target = 'cursor';
+  fitWave();
+}
+
+/** Cut points (starts and ends) of the other nodes made from the same file. */
+function otherCuts(n) {
+  const a = readyAsset(n);
+  const times = new Set();
+  if (!a) return [];
+  for (const o of graph.nodes) {
+    if (o === n || o.type !== 'audio' || o.asset !== n.asset || o.end == null) continue;
+    for (const t of [o.start, o.end]) if (t > 0 && t < a.buffer.duration) times.add(t);
+  }
+  return [...times];
+}
+
+/** Nodes whose piece touches this boundary from the other side: the two halves of a split. */
+function linked(n, which) {
+  const other = which === 'end' ? 'start' : 'end';
+  return graph.nodes.filter((o) => o !== n && o.type === 'audio' && o.asset === n.asset && o.end != null
+    && Math.abs(o[other] - n[which]) < 1e-7);
+}
+
+function boundaryLimits(n, which, links) {
+  let lo = 0, hi = readyAsset(n).buffer.duration;
+  if (which === 'end') {
+    lo = n.start + MIN_PIECE;
+    for (const o of links) hi = Math.min(hi, o.end - MIN_PIECE);
+  } else {
+    hi = n.end - MIN_PIECE;
+    for (const o of links) lo = Math.max(lo, o.start + MIN_PIECE);
+  }
+  return [lo, hi];
+}
+
+/** Move the start or end of a piece; `links` (the neighbours sharing that cut) move with it. */
+function moveBoundary(n, which, t, links, writeInput) {
+  const a = readyAsset(n);
+  if (!a) return;
+  const [lo, hi] = boundaryLimits(n, which, links);
+  const sr = a.buffer.sampleRate;
+  t = clamp(Math.round(t * sr) / sr, lo, hi);
+  if (lo <= hi && t !== n[which]) {
+    n[which] = t;
+    for (const o of links) o[which === 'end' ? 'start' : 'end'] = t;
+    if (wave.cursor != null && !(wave.cursor > n.start && wave.cursor < n.end)) wave.cursor = null;
+    for (const o of [n, ...links]) refreshAudioNode(o);
+    $('#w-range').textContent = rangeText(n);
+    scheduleSave();
+  }
+  syncTarget(writeInput);
+  drawWave();
+}
+
+function refreshAudioNode(n) {
+  const el = nodeEls.get(n.id);
+  if (!el) return;
+  el.querySelector('.meta').textContent = `${fmt(n.start)} – ${fmt(n.end)}`;
+  drawThumb(n, el);
+}
+
+const targetTime = (n) => (wave.target === 'cursor' ? wave.cursor : n[wave.target]);
+
+function syncTarget(writeInput) {
+  const n = selNode();
+  const input = $('#w-cursor');
+  const audio = n?.type === 'audio' && n.end != null;
+  $('#w-target').textContent = TARGET_LABEL[wave.target];
+  if (writeInput) {
+    const t = audio ? targetTime(n) : null;
+    input.value = t == null ? '' : fmt(t, 4);
+  }
+  input.classList.remove('bad');
+  $('#w-split').disabled = !(audio && wave.cursor != null && wave.cursor > n.start && wave.cursor < n.end);
+}
+
+function setCursor(t, writeInput) {
+  const n = selNode();
+  if (!readyAsset(n)) return;
+  wave.target = 'cursor';
+  wave.cursor = clamp(t, n.start, n.end);
+  syncTarget(writeInput);
+  if (audition) { stopAudition(); toggleAudition(); }
+  drawWave();
+}
+
+/** Step the current target: 1 ms, 10 ms with Shift, a single sample with Ctrl. */
+function nudge(dir, ev) {
+  const n = selNode();
+  const a = readyAsset(n);
+  if (!a) return;
+  const step = ev.ctrlKey || ev.metaKey ? 1 / a.buffer.sampleRate : ev.shiftKey ? 0.01 : 0.001;
+  if (wave.target === 'cursor') {
+    if (wave.cursor != null) setCursor(wave.cursor + dir * step, true);
+  } else {
+    moveBoundary(n, wave.target, n[wave.target] + dir * step, linked(n, wave.target), true);
+  }
+  reveal(targetTime(n));
+}
+
+/** Scroll the view so that t is visible. */
+function reveal(t) {
+  const a = readyAsset(selNode());
+  if (!a || t == null || (t >= wave.t0 && t <= wave.t1)) return;
+  const span = wave.t1 - wave.t0;
+  wave.t0 = clamp(t - span / 2, 0, a.buffer.duration - span);
+  wave.t1 = wave.t0 + span;
+  drawWave();
+}
+
+function zoomWave(factor, anchor) {
+  const a = readyAsset(selNode());
+  const old = wave.t1 - wave.t0;
+  if (!a || !(old > 0)) return;
+  const dur = a.buffer.duration;
+  const span = clamp(old * factor, Math.min(0.004, dur), dur);
+  anchor = clamp(anchor ?? (wave.t0 + wave.t1) / 2, wave.t0, wave.t1);
+  wave.t0 = clamp(anchor - ((anchor - wave.t0) * span) / old, 0, dur - span);
+  wave.t1 = wave.t0 + span;
+  drawWave();
+}
+
+function panWave(dt) {
+  const a = readyAsset(selNode());
+  if (!a) return;
+  const span = wave.t1 - wave.t0;
+  wave.t0 = clamp(wave.t0 + dt, 0, a.buffer.duration - span);
+  wave.t1 = wave.t0 + span;
+  drawWave();
+}
+
+function niceStep(raw) {
+  const steps = [0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
+  return steps.find((s) => s >= raw) ?? 600;
+}
+
+function drawWave() {
+  const n = selNode();
+  if (n?.type !== 'audio') return;
+  const wrap = $('#w-wrap');
+  const W = wrap.clientWidth, H = wrap.clientHeight;
+  if (!W || !H) return;
+  const g = sizeCanvas($('#w-canvas'), W, H);
+  const a = readyAsset(n);
+  if (!a || !(wave.t1 > wave.t0)) return;
+
+  const { t0, t1 } = wave, span = t1 - t0;
+  const xOf = (t) => ((t - t0) / span) * W;
+  const visible = (t) => t >= t0 && t <= t1;
+  const xs = clamp(xOf(n.start), 0, W), xe = clamp(xOf(n.end), 0, W);
+
+  // the piece itself sits on a lighter band; the rest of the file is dimmed
+  g.fillStyle = '#16191d';
+  g.fillRect(xs, RULER, xe - xs, H - RULER);
+  g.fillStyle = css('--panel2');
+  g.fillRect(0, 0, W, RULER);
+
+  // ruler
+  const step = niceStep((span / W) * 90);
+  const digits = step >= 1 ? 0 : step >= 0.1 ? 1 : step >= 0.01 ? 2 : step >= 0.001 ? 3 : 4;
+  g.font = `11px ${css('--mono')}`;
+  g.textBaseline = 'middle';
+  for (let i = Math.ceil(t0 / step); i * step <= t1; i++) {
+    const x = Math.round(xOf(i * step));
+    g.fillStyle = css('--line');
+    g.fillRect(x, 0, 1, H);
+    g.fillStyle = css('--dim');
+    g.fillText(fmt(i * step, digits), x + 4, RULER / 2);
+  }
+  g.fillStyle = css('--line');
+  g.fillRect(0, RULER, W, 1);
+
+  paintWave(g, a, t0, t1, 0, RULER + 2, W, H - RULER - 4, css('--audio'), [n.start, n.end], '#2b4257');
+
+  g.fillStyle = 'rgba(0, 0, 0, 0.45)'; // shade what lies outside the piece
+  g.fillRect(0, RULER + 1, xs, H - RULER - 1);
+  g.fillRect(xe, RULER + 1, W - xe, H - RULER - 1);
+
+  // cut points of other nodes made from the same file: dashed line + marker at the bottom
+  for (const c of otherCuts(n)) {
+    if (!visible(c) || c === n.start || c === n.end) continue;
+    const x = Math.round(xOf(c)) + 0.5;
+    g.strokeStyle = 'rgba(255, 255, 255, 0.4)';
+    g.lineWidth = 1;
+    g.setLineDash([3, 4]);
+    g.beginPath(); g.moveTo(x, RULER + 1); g.lineTo(x, H); g.stroke();
+    g.setLineDash([]);
+    g.fillStyle = '#d0d0d0';
+    g.beginPath(); g.moveTo(x - 7, H); g.lineTo(x + 7, H); g.lineTo(x, H - MARKER + 2); g.fill();
+  }
+
+  // start / end handles of this piece
+  for (const which of ['start', 'end']) {
+    if (!visible(n[which])) continue;
+    const x = Math.round(xOf(n[which]));
+    const dir = which === 'start' ? 1 : -1;
+    g.fillStyle = wave.target === which ? '#fff' : css('--script');
+    g.fillRect(x - 1, RULER + 1, 2, H - RULER - 1);
+    g.fillRect(dir > 0 ? x : x - 9, RULER + 1, 9, 3);
+    g.fillRect(dir > 0 ? x : x - 9, H - 3, 9, 3);
+    g.fillRect(dir > 0 ? x : x - 7, (H + RULER) / 2 - 10, 7, 20); // grip
+  }
+
+  // playheads
+  const now = audioCtx ? engine.now() : 0;
+  const heads = [];
+  for (const v of engine.voices()) if (v.node === n.id && v.t0 <= now && now < v.t1) heads.push(v.offset + now - v.t0);
+  if (audition) heads.push(audition.offset + Math.max(0, audioCtx.currentTime - audition.t0));
+  g.fillStyle = '#fff';
+  for (const t of heads) {
+    if (!visible(t)) continue;
+    const x = Math.round(xOf(t));
+    g.fillRect(x, 0, 1, H);
+    g.beginPath(); // marker in the ruler
+    g.moveTo(x - 5, 0); g.lineTo(x + 6, 0); g.lineTo(x + 0.5, 9);
+    g.fill();
+  }
+
+  // split cursor
+  if (wave.cursor != null && visible(wave.cursor)) {
+    const x = Math.round(xOf(wave.cursor));
+    g.fillStyle = css('--counter');
+    g.fillRect(x - 1, RULER, 2, H - RULER);
+    const label = fmt(wave.cursor);
+    const tw = g.measureText(label).width + 8;
+    const lx = x + 3 + tw > W ? x - 3 - tw : x + 3;
+    g.fillRect(lx, RULER + 4, tw, 16);
+    g.fillStyle = '#000';
+    g.fillText(label, lx + 4, RULER + 12.5);
+  }
+}
+
+{
+  const wrap = $('#w-wrap');
+  const input = $('#w-cursor');
+  const timeAt = (ev) => {
+    const r = wrap.getBoundingClientRect();
+    return wave.t0 + clamp((ev.clientX - r.left) / r.width, 0, 1) * (wave.t1 - wave.t0);
+  };
+  const inRuler = (ev) => ev.clientY - wrap.getBoundingClientRect().top < RULER;
+  /** What is under the pointer: a handle ('start' | 'end'), the 'cursor', or nothing. */
+  const hitTest = (ev) => {
+    const n = selNode();
+    if (!readyAsset(n) || !(wave.t1 > wave.t0)) return null;
+    const r = wrap.getBoundingClientRect();
+    const x = ev.clientX - r.left;
+    const xOf = (t) => ((t - wave.t0) / (wave.t1 - wave.t0)) * r.width;
+    const ds = Math.abs(x - xOf(n.start)), de = Math.abs(x - xOf(n.end));
+    if (Math.min(ds, de) <= 8) return ds <= de ? 'start' : 'end';
+    if (wave.cursor != null && Math.abs(x - xOf(wave.cursor)) <= 5) return 'cursor';
+    return null;
+  };
+  /** The other-node cut marker (bottom strip) under the pointer, if any. */
+  const markerAt = (ev) => {
+    const n = selNode();
+    const r = wrap.getBoundingClientRect();
+    if (!readyAsset(n) || !(wave.t1 > wave.t0) || ev.clientY < r.bottom - MARKER - 2) return null;
+    const x = ev.clientX - r.left;
+    let best = null, bestD = 9;
+    for (const c of otherCuts(n)) {
+      if (c === n.start || c === n.end) continue;
+      const d = Math.abs(x - ((c - wave.t0) / (wave.t1 - wave.t0)) * r.width);
+      if (d < bestD) { best = c; bestD = d; }
+    }
+    return best;
+  };
+  /** Jump the current target (the handle or cursor touched last) onto a marker. */
+  const jumpTo = (n, c) => {
+    if (wave.target === 'cursor') {
+      if (c > n.start && c < n.end) setCursor(c, true);
+      return;
+    }
+    const links = linked(n, wave.target);
+    const [lo, hi] = boundaryLimits(n, wave.target, links);
+    if (c >= lo && c <= hi) { moveBoundary(n, wave.target, c, links, true); tightenWave(); }
+  };
+  /** While dragging near the left/right edge, scroll so a boundary can be pulled further out. */
+  const edgeScroll = (ev) => {
+    const r = wrap.getBoundingClientRect();
+    const span = wave.t1 - wave.t0;
+    if (ev.clientX < r.left + 24) panWave(-span * 0.02);
+    else if (ev.clientX > r.right - 24) panWave(span * 0.02);
+  };
+  let dragging = false;
+  wrap.addEventListener('pointermove', (e) => {
+    if (dragging) return;
+    const hit = inRuler(e) ? 'ruler' : markerAt(e) != null ? 'marker' : hitTest(e);
+    wrap.style.cursor = hit === 'ruler' || hit === 'marker' ? 'pointer' : hit ? 'ew-resize' : '';
+  });
+
+  wrap.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    input.blur();
+    const n = selNode();
+    if (!readyAsset(n) || !(wave.t1 > wave.t0)) return;
+    if (inRuler(e)) return seekNode(n, timeAt(e)); // the ruler moves playback
+    const marker = markerAt(e);
+    if (marker != null) return jumpTo(n, marker);
+
+    const hit = hitTest(e);
+    let move;
+    if (hit === 'start' || hit === 'end') {
+      // Both halves of a split share the cut and move together; Alt moves this piece alone.
+      const links = e.altKey ? [] : linked(n, hit);
+      wave.target = hit;
+      syncTarget(true);
+      drawWave();
+      move = (ev) => {
+        edgeScroll(ev);
+        moveBoundary(n, hit, timeAt(ev), links, true);
+      };
+    } else {
+      const t = timeAt(e);
+      if (hit !== 'cursor' && (t < n.start || t > n.end)) return; // outside the piece
+      move = (ev) => setCursor(timeAt(ev), true);
+      move(e);
+    }
+    dragging = true;
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', () => {
+      window.removeEventListener('pointermove', move);
+      dragging = false;
+      if (hit === 'start' || hit === 'end') tightenWave();
+    }, { once: true });
+  });
+
+  wrap.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const span = wave.t1 - wave.t0;
+    if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) panWave(((e.deltaX || e.deltaY) / wrap.clientWidth) * span);
+    else zoomWave(Math.exp(e.deltaY * 0.002), timeAt(e));
+  }, { passive: false });
+  new ResizeObserver(() => drawWave()).observe(wrap);
+
+  const anchor = () => {
+    const n = selNode();
+    const t = n?.type === 'audio' ? targetTime(n) : null;
+    return t != null && t >= wave.t0 && t <= wave.t1 ? t : undefined;
+  };
+  $('#w-zin').addEventListener('click', () => zoomWave(0.5, anchor()));
+  $('#w-zout').addEventListener('click', () => zoomWave(2, anchor()));
+  $('#w-fit').addEventListener('click', () => { fitWave(); drawWave(); });
+  $('#w-prev').addEventListener('click', (e) => nudge(-1, e));
+  $('#w-next').addEventListener('click', (e) => nudge(1, e));
+
+  // The time box edits the current target. The cursor follows as you type;
+  // a start/end boundary moves when the value is confirmed (Enter or leaving the box).
+  input.addEventListener('input', () => {
+    const n = selNode();
+    if (!readyAsset(n) || wave.target !== 'cursor') return;
+    const t = parseTime(input.value);
+    if (t == null || t <= n.start || t >= n.end) {
+      wave.cursor = null;
+      syncTarget(false);
+      input.classList.toggle('bad', input.value.trim() !== '');
+      input.title = `Enter a time between ${fmt(n.start)} and ${fmt(n.end)} (m:ss.mmm or seconds)`;
+      return drawWave();
+    }
+    setCursor(t, false);
+    reveal(t);
+  });
+  input.addEventListener('change', () => {
+    const n = selNode();
+    if (!readyAsset(n) || wave.target === 'cursor') return;
+    const links = linked(n, wave.target);
+    const [lo, hi] = boundaryLimits(n, wave.target, links);
+    const t = parseTime(input.value);
+    if (t == null || t < lo - 1e-9 || t > hi + 1e-9) {
+      input.classList.add('bad');
+      input.title = `Enter a time between ${fmt(lo)} and ${fmt(hi)} (m:ss.mmm or seconds)`;
+      return;
+    }
+    moveBoundary(n, wave.target, t, links, true);
+    tightenWave();
+    reveal(n[wave.target]);
+  });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') input.blur(); });
+
+  $('#w-split').addEventListener('click', () => {
+    const n = selNode();
+    if (n?.type === 'audio' && wave.cursor != null) { stopAudition(); splitNode(n, wave.cursor); }
+  });
+  $('#w-audition').addEventListener('click', () => toggleAudition());
+  $('#w-seek').addEventListener('click', () => {
+    const n = selNode();
+    if (readyAsset(n)) seekNode(n, wave.cursor ?? n.start);
+  });
+}
+
+// --- audition: listen to the selected piece without touching graph playback state
+function stopAudition() {
+  if (!audition) return;
+  audition.src.onended = null;
+  try { audition.src.stop(); } catch { /* already ended */ }
+  audition = null;
+  syncAudition();
+}
+function syncAudition() {
+  const b = $('#w-audition');
+  b.textContent = audition ? '■ Stop' : '▶ Listen';
+  b.classList.toggle('on', !!audition);
+}
+function toggleAudition() {
+  if (audition) return stopAudition();
+  const n = selNode();
+  const a = n?.type === 'audio' ? assets.get(n.asset) : null;
+  if (a?.state !== 'ready' || n.end == null) return;
+  const c = ctx();
+  c.resume();
+  const from = wave.cursor != null && wave.cursor < n.end ? wave.cursor : n.start;
+  if (!(n.end - from > 0)) return;
+  const src = c.createBufferSource();
+  src.buffer = a.buffer;
+  src.connect(c.destination);
+  const mine = (audition = { src, t0: c.currentTime + 0.02, offset: from });
+  src.start(mine.t0, from, n.end - from);
+  src.onended = () => { if (audition === mine) { audition = null; syncAudition(); kick(); } };
+  syncAudition();
+  kick();
+}
+
+// --- script editor
+{
+  const code = $('#s-code');
+  code.addEventListener('input', () => {
+    const n = selNode();
+    if (n?.type !== 'script') return;
+    n[n.mode === 'class' ? 'cls' : 'fn'] = code.value;
+    engine.clearError(n.id);
+    scheduleSave();
+    kick();
+  });
+  code.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab' || e.shiftKey) return;
+    e.preventDefault();
+    code.setRangeText('  ', code.selectionStart, code.selectionEnd, 'end');
+    code.dispatchEvent(new Event('input'));
+  });
+  $('#d-script .seg').addEventListener('click', (e) => {
+    const n = selNode();
+    const mode = e.target.closest('button')?.dataset.mode;
+    if (n?.type !== 'script' || !mode || mode === n.mode) return;
+    n.mode = mode;
+    engine.clearError(n.id);
+    commit();
+    renderDetail();
+  });
+}
+
+// ---------------------------------------------------------------- live state (playing, counters, errors)
+function updateLive() {
+  const now = audioCtx ? engine.now() : 0;
+  const voices = engine.voices();
+  const flashes = audioCtx ? engine.flashes() : [];
+  let layoutChanged = false;
+
+  for (const n of graph.nodes) {
+    const el = nodeEls.get(n.id);
+    if (!el) continue;
+    const info = engine.info(n);
+    let playing = false;
+
+    if (n.type === 'audio') {
+      let cur = null, count = 0;
+      for (const v of voices) {
+        if (v.node !== n.id || v.t0 > now || now >= v.t1) continue;
+        count++;
+        if (!cur || v.t0 > cur.t0) cur = v;
+      }
+      playing = !!cur;
+      if (cur) {
+        const frac = (cur.offset + now - cur.t0 - n.start) / (n.end - n.start);
+        el.querySelector('.progress').style.width = `${clamp(frac, 0, 1) * 100}%`;
+      }
+      const stop = el.querySelector('.stop');
+      stop.hidden = !count;
+      stop.textContent = count > 1 ? `■ ${count}` : '■';
+      stop.title = count > 1 ? `Remove the ${count} playing fronts on this node` : 'Remove the playing front on this node';
+    } else {
+      const f = flashes.findLast((x) => x.node === n.id && x.time <= now && now < x.time + 0.3);
+      playing = !!f;
+      for (const p of el.querySelectorAll('.port.out')) p.classList.toggle('hot', !!f && p.dataset.port === f.port);
+      if (n.type === 'counter') el.querySelector('.left').textContent = `${Math.max(0, n.count - info.used)} left`;
+    }
+    el.classList.toggle('playing', playing);
+
+    const fixed = staticError(n);
+    const err = fixed ?? (info.error ? `${info.error}${info.errors > 1 ? ` (×${info.errors})` : ''}` : null);
+    const line = el.querySelector('.errline');
+    if (line.hidden !== !err) { line.hidden = !err; layoutChanged = true; }
+    if (err && line.textContent !== `⚠ ${err}`) { line.textContent = `⚠ ${err}`; line.title = err; }
+    el.classList.toggle('error', !!err);
+  }
+  if (layoutChanged) renderEdges();
+
+  const s = engine.stats();
+  const status = $('#status');
+  const fronts = `${s.fronts} front${s.fronts === 1 ? '' : 's'}`;
+  status.textContent = s.paused ? `Paused · ${fronts}`
+    : s.active ? `Playing · ${fronts}`
+      : s.initialized ? 'Finished · state kept until Reset' : 'Idle';
+  status.classList.toggle('on', s.active && !s.paused);
+  const pause = $('#pause');
+  pause.disabled = !s.active;
+  pause.textContent = s.paused ? '▶ Resume' : '⏸ Pause';
+  pause.classList.toggle('armed', s.paused);
+  $('#app').classList.toggle('paused', s.paused);
+  $('#warning').textContent = s.warning ? `⚠ ${s.warning}` : '';
+  $('#reset').classList.toggle('armed', s.initialized);
+  $('#undo').disabled = !history.undo.length;
+  $('#redo').disabled = !history.redo.length;
+
+  const n = selNode();
+  if (n?.type === 'script') {
+    const info = engine.info(n);
+    const err = staticError(n) ?? info.error;
+    const el = $('#s-status');
+    el.className = err ? 'bad' : info.stale ? 'warn' : '';
+    el.textContent = err ? `⚠ ${err}`
+      : info.stale ? 'Edited after it was initialised — press Reset to rebuild it'
+        : n.mode === 'class' ? (info.built ? '✓ initialised' : '✓ compiles · will be constructed on first play') : '✓ compiles';
+    el.title = err ?? '';
+  }
+}
+
+let rafPending = false;
+function kick() {
+  if (rafPending) return;
+  rafPending = true;
+  requestAnimationFrame(() => {
+    rafPending = false;
+    updateLive();
+    if (selNode()?.type === 'audio') drawWave();
+    const running = !engine.stats().paused && (engine.active() || (audioCtx && engine.flashes().length));
+    if (running || audition) kick();
+  });
+}
+
+// ---------------------------------------------------------------- boot
+async function boot() {
+  applyView();
+  try {
+    const info = await (await fetch('/api/info')).json();
+    $('#dir').textContent = info.dir;
+    document.title = `soundloop — ${info.dir.split(/[\\/]/).pop()}`;
+    for (const a of info.assets) assets.set(a.path, { ...a, state: 'idle' });
+  } catch (e) {
+    $('#dir').textContent = `Could not reach the soundloop server: ${e.message}`;
+  }
+  renderAssets();
+  try {
+    graph = sanitize(await (await fetch('/api/project')).json());
+  } catch { /* start with an empty graph */ }
+  applyView();
+  history.last = snapshot();
+  renderNodes();
+  renderEdges();
+  renderDetail();
+  for (const path of new Set(graph.nodes.filter((n) => n.type === 'audio').map((n) => n.asset))) loadAsset(path);
+}
+boot();
