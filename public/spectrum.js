@@ -277,7 +277,7 @@ const fmtFreq = (f) => (f >= 1000 ? `${+(f / 1000).toFixed(f >= 10000 ? 0 : 1)} 
  * The editor lives in #spectrum. open() shows it for one piece of audio and resolves when the
  * user leaves it: with the new stroke list if anything changed, otherwise with null.
  */
-export function createSpectrumEditor({ getCtx, getOutputGain }) {
+export function createSpectrumEditor({ getCtx, getOutput }) {
   const root = $('#spectrum'), wrap = $('#sp-wrap'), canvas = $('#sp-canvas');
   let job = null;        // { name, chans, sr, start, end, volume, original, resolve }
   let strokes = [];      // working copy
@@ -453,8 +453,8 @@ export function createSpectrumEditor({ getCtx, getOutputGain }) {
     ctx.resume();
     const src = ctx.createBufferSource(), gain = ctx.createGain();
     src.buffer = previewCache.buffer;
-    gain.gain.value = getOutputGain() * mine.volume;
-    src.connect(gain); gain.connect(ctx.destination);
+    gain.gain.value = mine.volume;
+    src.connect(gain); gain.connect(getOutput());
     const offset = view.t0;
     const it = (preview = { src, startedAt: ctx.currentTime + 0.02, offset });
     src.start(it.startedAt, offset - mine.start);

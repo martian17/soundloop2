@@ -15,7 +15,6 @@
     <span id="warning"></span>
     <span id="status" class="dim">Idle</span>
     <span id="save" class="dim"></span>
-    <input id="master" class="vol" type="range" min="0" max="100" step="1" value="100" title="Master volume">
     <button id="undo" title="Undo (Ctrl+Z)" disabled>↶</button>
     <button id="redo" title="Redo (Ctrl+Shift+Z)" disabled>↷</button>
     <button id="pause" title="Pause or resume every playing front" disabled>⏸ Pause</button>
@@ -58,6 +57,7 @@
         <p><b>Build a graph.</b> Drag assets or branch nodes from the left onto the canvas. Drag from a node's right-hand circle to another node to set what plays next. Several lines from one circle play together; a line back to an earlier node makes a loop.</p>
         <p><b>Cut audio.</b> Select an audio node to see its waveform here, pick a position and split it into two connected nodes. Drag the green start/end handles to move a cut afterwards (both halves of a split move together; hold Alt to move one alone), or nudge with ← → (Shift: 10 ms, Ctrl: one sample). Triangles at the bottom mark cuts of other nodes from the same file: click a handle (or set the cursor), then click a triangle to move it exactly onto that cut.</p>
         <p><b>Edit the spectrum.</b> <i>Spectrum</i> opens the selected node's spectrogram; paint with the eraser to remove sound. Leaving the editor saves the mask and the edited audio in <code>soundloop-generated/</code> (✎ marks edited nodes).</p>
+        <p><b>Mix.</b> The strips on the right are the master output and the selected nodes: fader in dB (double-click for 0 dB, Ctrl for fine steps, or type a value), pan knob, <b>M</b> mute and <b>S</b> solo. Meters show the peak after the fader; click one to clear its peak number.</p>
         <p><b>Play.</b> Press ▶ on any node to start a playing front there; ■ on a playing node removes its front. With an audio node selected, click the time ruler above the waveform to jump its front to that position (or start one there). Pause freezes every front; Reset stops everything and resets counters and class scripts.</p>
       </div>
       <p id="d-note" hidden></p>
@@ -77,9 +77,6 @@
         <button id="w-seek" title="Move this node's playing front to the marked position, or start one there. Clicking the time ruler does the same.">⏵ Play from here</button>
         <button id="w-audition" title="Preview from the marked position without affecting graph playback (Space)">▶ Listen</button>
         <span class="sep"></span>
-        <label for="w-vol">Vol</label>
-        <input id="w-vol" class="vol" type="range" min="0" max="200" step="1" value="100" title="Volume of this node (double-click to reset to 100%)">
-        <span id="w-volv" class="dim">100%</span>
         <button id="w-bake" title="Write the selected node(s) out as WAV files in the soundloop-generated folder. A baked node's file is refreshed automatically when the node changes.">⤓ Bake</button>
         <button id="w-spectrum" title="Open the spectrum editor: erase parts of this node's sound by painting on its spectrogram">◩ Spectrum</button>
         <span class="sep"></span>
@@ -107,6 +104,8 @@
       <textarea id="s-code" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
     </section>
   </footer>
+
+  <aside id="mixer" aria-label="Mixer"></aside>
 
   <div id="spectrum" hidden>
     <div class="bar">

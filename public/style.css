@@ -48,7 +48,7 @@ input.bad { border-color: var(--error); }
 
 #app {
   display: grid;
-  grid-template-columns: 250px minmax(0, 1fr);
+  grid-template-columns: 250px minmax(0, 1fr) auto;
   grid-template-rows: 42px minmax(0, 1fr) 250px;
   height: 100vh;
 }
@@ -123,6 +123,7 @@ input.bad { border-color: var(--error); }
 
 /* ---------- graph ---------- */
 #graph {
+  grid-column: 2 / 4;
   position: relative;
   overflow: hidden;
   background: var(--bg);
@@ -270,6 +271,8 @@ path.temp { fill: none; stroke: var(--text); stroke-width: 2; stroke-dasharray: 
 
 /* ---------- bottom panel ---------- */
 #detail {
+  grid-column: 2;
+  grid-row: 3;
   min-width: 0;
   background: var(--panel);
   border-top: 1px solid var(--line);
@@ -297,9 +300,92 @@ path.temp { fill: none; stroke: var(--text); stroke-width: 2; stroke-dasharray: 
 #w-range, #s-hint { flex-shrink: 20; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #w-baked { flex-shrink: 30; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
 #w-baked.bad { color: var(--error); }
-#w-volv { min-width: 3.2em; font-family: var(--mono); font-size: 12px; }
-input.vol { width: 90px; padding: 0; accent-color: var(--audio); cursor: pointer; }
+/* horizontal sliders: a slot with a metal cap, like the faders of the mixer */
+input.vol { -webkit-appearance: none; appearance: none; width: 96px; height: 18px; padding: 0; border: 0; background: transparent; cursor: pointer; }
 input.vol:focus { outline: none; }
+input.vol::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: #080808; box-shadow: 0 1px 0 #5a5a5a; }
+input.vol::-moz-range-track { height: 4px; border-radius: 2px; background: #080808; box-shadow: 0 1px 0 #5a5a5a; }
+input.vol::-webkit-slider-thumb {
+  -webkit-appearance: none; width: 24px; height: 14px; margin-top: -5px;
+  border: 1px solid #141414; border-radius: 3px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+  background: linear-gradient(90deg, #fdfdfd, #c4c4c4 30%, #8c8c8c 46%, #1e1e1e 47%, #1e1e1e 53%, #e6e6e6 54%, #b3b3b3 75%, #7d7d7d);
+}
+input.vol::-moz-range-thumb {
+  width: 22px; height: 12px;
+  border: 1px solid #141414; border-radius: 3px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+  background: linear-gradient(90deg, #fdfdfd, #c4c4c4 30%, #8c8c8c 46%, #1e1e1e 47%, #1e1e1e 53%, #e6e6e6 54%, #b3b3b3 75%, #7d7d7d);
+}
+
+/* ---------- mixer: strips in the style of a DAW mixer ---------- */
+#mixer {
+  grid-column: 3;
+  grid-row: 3;
+  display: flex;
+  max-width: 46vw;
+  overflow-x: auto;
+  overflow-y: hidden;
+  background: #8d8d8d;
+  border-top: 1px solid var(--line);
+  border-left: 1px solid #111;
+  user-select: none;
+}
+.strip {
+  flex: none;
+  width: 118px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 26px;
+  grid-template-rows: 36px minmax(0, 1fr) 17px;
+  column-gap: 3px;
+  padding: 3px 4px 2px 5px;
+  background: linear-gradient(90deg, #b6b6b6, #a2a2a2);
+  border-right: 1px solid #5c5c5c;
+  box-shadow: inset 1px 0 0 #cfcfcf;
+  color: #1c1c1c;
+}
+.strip.master { background: linear-gradient(90deg, #c6c6c6, #adadad); }
+.strip .pan { grid-column: 1 / -1; display: flex; flex-direction: column; align-items: center; cursor: ns-resize; touch-action: none; }
+.strip .knob {
+  position: relative; width: 20px; height: 20px; border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, #fbfbfb, #c9c9c9 55%, #858585);
+  border: 1px solid #454545; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+  transform: rotate(var(--rot, 0deg));
+}
+.strip .knob i { position: absolute; left: 50%; top: 1px; width: 2px; height: 7px; margin-left: -1px; background: #1c1c1c; border-radius: 1px; }
+.strip .panv { font-size: 10px; line-height: 13px; color: #262626; }
+.strip .well { position: relative; background: #232323; border: 1px solid #101010; border-radius: 3px; box-shadow: inset 0 1px 3px #000; }
+.strip .dbv {
+  position: absolute; left: 0; top: 0; width: 100%; height: 15px; padding: 0;
+  border: 0; border-radius: 0; background: transparent; color: #cfcfcf;
+  font: 10px/15px var(--mono); text-align: center; cursor: text;
+}
+.strip .dbv:focus { outline: 1px solid var(--audio); background: #000; }
+.strip .meter { position: absolute; left: 2px; top: 16px; width: 50px; height: calc(100% - 18px); cursor: pointer; }
+.strip .fader { position: absolute; right: 1px; top: 16px; bottom: 2px; width: 26px; cursor: ns-resize; touch-action: none; }
+.strip .slot { position: absolute; left: 50%; top: 5px; bottom: 5px; width: 3px; margin-left: -1.5px; background: #070707; border-radius: 2px; box-shadow: 1px 0 0 #4c4c4c; }
+.strip .cap {
+  position: absolute; left: 3px; width: 20px; height: 30px;
+  bottom: calc(var(--pos, 0.7) * (100% - 30px));
+  border: 1px solid #141414; border-radius: 3px; box-shadow: 0 2px 4px rgba(0, 0, 0, 0.7);
+  background: linear-gradient(#fdfdfd, #c4c4c4 30%, #8c8c8c 46%, #1e1e1e 47%, #1e1e1e 53%, #e6e6e6 54%, #b3b3b3 75%, #7d7d7d);
+}
+.strip .btns { display: flex; flex-direction: column; gap: 4px; padding-top: 1px; }
+.strip .btns button {
+  width: 24px; height: 21px; padding: 0; border-radius: 3px;
+  border: 1px solid #585858; background: linear-gradient(#f3f3f3, #cdcdcd);
+  color: #222; font-weight: 700; font-size: 11px;
+}
+.strip .btns button:hover { border-color: #222; }
+.strip .btns .m.on { background: linear-gradient(#ff5d4d, #d3271a); border-color: #7a1008; color: #fff; }
+.strip .btns .s.on { background: linear-gradient(#ffe866, #e0b612); border-color: #8a6c00; color: #222; }
+.strip .name { grid-column: 1 / -1; align-self: end; font-size: 10px; line-height: 15px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.strip.silenced .meter { opacity: 0.5; }
+
+/* mute / solo shown on the node boxes */
+.node .mixflag { flex: none; padding: 1px 4px; border-radius: 3px; font-size: 9px; font-weight: 700; line-height: 12px; }
+.node .mixflag:empty { display: none; }
+.node .mixflag.m { background: #d3271a; color: #fff; }
+.node .mixflag.s { background: #e0b612; color: #222; }
+.node.silenced .thumb { opacity: 0.35; }
 .bar .sep { width: 1px; height: 18px; background: var(--line); margin: 0 2px; }
 #w-range { font-family: var(--mono); font-size: 12px; }
 #w-cursor { font-family: var(--mono); }

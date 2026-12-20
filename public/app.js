@@ -1,4 +1,5 @@
-import { createEngine, compileScript, nodeName, volumeOf, isScripted, isWait } from './engine.js';
+import { createEngine, compileScript, nodeName, volumeOf, panOf, isScripted, isWait } from './engine.js';
+import { createMixer } from './mixer.js';
 import { createSpectrumEditor, applyMask, strokesHash, cleanStrokes } from './spectrum.js';
 
 // ---------------------------------------------------------------- helpers
@@ -94,7 +95,6 @@ const make = {
 let graph = { nodes: [], edges: [], view: { x: 60, y: 60, k: 1 }, baked: {} };
 let generatedDir = 'soundloop-generated';
 let serverOutdated = false; // the server process predates this page: no baking, no mask files
-let masterVolume = 1;
 let selected = null; // primary selection, shown in the bottom panel: { kind: 'node' | 'edge', id }
 const multi = new Set(); // ids of every selected node (Shift+click adds); includes the primary one
 const waveMemory = new Map(); // node id -> waveform view + cursor, so reselecting a node restores them
@@ -287,6 +287,8 @@ function sanitize(p) {
       n.start = Math.max(0, Number(raw.start) || 0);
       n.end = Number.isFinite(raw.end) ? raw.end : null;
       if (raw.volume != null) n.volume = volumeOf(raw);
+      if (panOf(raw)) n.pan = panOf(raw); else delete n.pan;
+      for (const key of ['mute', 'solo']) { if (raw[key] === true) n[key] = true; else delete n[key]; }
       delete n.strokes; // strokes only ever come from the mask file
       if (typeof n.mask !== 'string') delete n.mask;
     }
@@ -489,6 +491,7 @@ function buildNode(n) {
     h('div', { class: 'head' },
       h('button', { class: 'play', title: 'Play from this node', text: '▶' }),
       h('span', { class: 'title', text: titleOf(n), title: n.type === 'audio' ? n.asset : null }),
+      n.type === 'audio' ? h('span', { class: 'mixflag' }) : null,
       holdsFronts(n) ? h('button', { class: 'stop', title: 'Remove the playing front on this node', text: '■', hidden: true }) : null,
       h('button', { class: 'del', title: 'Remove node', text: '×' })),
     body,
@@ -568,6 +571,8 @@ function renderNodes() {
     if (n.type === 'audio') drawThumb(n, el);
   }
   $('#graph-hint').hidden = graph.nodes.length > 0;
+  paintMix();
+  mixer.render();
   updateLive();
 }
 
@@ -624,6 +629,7 @@ function commit() {
 function paintSelection() {
   for (const [id, el] of nodeEls) el.classList.toggle('selected', multi.has(id));
   for (const g of edgesEl.querySelectorAll('g.edge')) g.classList.toggle('selected', selected?.kind === 'edge' && selected.id === g.dataset.id);
+  mixer.render(); // one strip per selected audio node
 }
 
 /**
@@ -767,7 +773,7 @@ function splitNode(n, t) {
   t = Math.round(t * sr) / sr; // cut on a sample boundary so the two halves join seamlessly
   if (!(t > n.start && t < n.end)) return;
   const b = { id: uid(), type: 'audio', asset: n.asset, start: t, end: n.end, x: n.x + 250, y: n.y };
-  if (n.volume != null) b.volume = n.volume;
+  for (const key of ['volume', 'pan', 'mute', 'solo']) if (n[key] != null) b[key] = n[key];
   if (n.strokes?.length) b.strokes = n.strokes; // strokes are in file time, so both halves keep their share
   // drop it to the right of the first half, sliding down past anything already there
   const boxes = graph.nodes.map((o) => {
@@ -1042,8 +1048,7 @@ function renderDetail() {
     $('#w-name').textContent = nodeName(n);
     $('#w-range').textContent = ready ? rangeText(n) : '';
     $('#w-msg').textContent = ready ? '' : !a ? `File not found: ${n.asset}` : a.state === 'error' ? `Could not decode this file: ${a.error}` : 'Decoding…';
-    for (const id of ['#w-cursor', '#w-prev', '#w-next', '#w-seek', '#w-audition', '#w-vol', '#w-bake', '#w-spectrum', '#w-zin', '#w-zout', '#w-fit']) $(id).disabled = !ready;
-    syncVolume(n);
+    for (const id of ['#w-cursor', '#w-prev', '#w-next', '#w-seek', '#w-audition', '#w-bake', '#w-spectrum', '#w-zin', '#w-zout', '#w-fit']) $(id).disabled = !ready;
     syncTarget(true);
     drawWave();
   } else {
@@ -1496,38 +1501,110 @@ function drawWave() {
   });
 }
 
-// --- volume
-function syncVolume(n) {
-  const pct = Math.round(volumeOf(n) * 100);
-  $('#w-vol').value = String(pct);
-  $('#w-volv').textContent = `${pct}%`;
+// --- mixer: master strip plus one strip per selected audio node
+// Node settings (volume, pan, mute, solo) live on the nodes and so are saved and undoable;
+// the master strip belongs to this browser, not to the project.
+const MASTER_KEY = 'soundloop.mixer';
+const masterMix = (() => {
+  const mix = { volume: 1, pan: 0, mute: false };
+  try {
+    const saved = JSON.parse(localStorage.getItem(MASTER_KEY) ?? 'null');
+    if (saved && typeof saved === 'object') {
+      mix.volume = volumeOf(saved);
+      mix.pan = panOf(saved);
+      mix.mute = !!saved.mute;
+    } else {
+      const pct = Number(localStorage.getItem('soundloop.master')); // setting of earlier versions, in percent
+      if (pct > 0 && pct <= 100) mix.volume = pct / 100;
+    }
+  } catch { /* defaults */ }
+  return mix;
+})();
+engine.setMaster(masterMix);
+
+/** Is this audio node heard, given mutes and solos? (Same rule as the engine.) */
+const anySolo = () => graph.nodes.some((n) => n.type === 'audio' && n.solo);
+const isAudible = (n, solo = anySolo()) => !n.mute && (!!n.solo || !solo);
+
+/** Show mute / solo on the node boxes and hand the mix to the engine. */
+function paintMix() {
+  const solo = anySolo();
+  for (const n of graph.nodes) {
+    const el = n.type === 'audio' ? nodeEls.get(n.id) : null;
+    if (!el) continue;
+    el.classList.toggle('silenced', !isAudible(n, solo));
+    const flag = el.querySelector('.mixflag');
+    flag.textContent = n.mute ? 'M' : n.solo ? 'S' : '';
+    flag.className = `mixflag ${n.mute ? 'm' : n.solo ? 's' : ''}`;
+    flag.title = n.mute ? 'Muted' : n.solo ? 'Soloed' : '';
+  }
+  engine.refreshMix();
 }
 
-{
-  const setVolume = (pct) => {
-    const n = selNode();
-    if (n?.type !== 'audio') return;
-    if (pct === 100) delete n.volume; else n.volume = pct / 100;
-    engine.setVolume(n.id, volumeOf(n));
-    syncVolume(n);
+function setNodeMix(id, patch) {
+  const n = nodeById(id);
+  if (n?.type !== 'audio') return;
+  if ('volume' in patch) {
+    const v = Math.round(volumeOf(patch) * 1e5) / 1e5;
+    if (v === 1) delete n.volume; else n.volume = v;
     refreshAudioNode(n);
-    drawWave();
-    scheduleSave();
-  };
-  $('#w-vol').addEventListener('input', (e) => setVolume(Number(e.target.value)));
-  $('#w-vol').addEventListener('dblclick', () => setVolume(100));
-
-  const master = $('#master');
-  const stored = Number(localStorage.getItem('soundloop.master'));
-  if (Number.isFinite(stored) && stored > 0 && stored <= 100 && localStorage.getItem('soundloop.master') != null) master.value = String(stored);
-  const applyMaster = () => {
-    masterVolume = Number(master.value) / 100;
-    engine.setMaster(masterVolume);
-    master.title = `Master volume ${master.value}%`;
-  };
-  master.addEventListener('input', () => { applyMaster(); localStorage.setItem('soundloop.master', master.value); });
-  applyMaster();
+    if (selNode() === n) drawWave();
+  }
+  if ('pan' in patch) { if (panOf(patch)) n.pan = panOf(patch); else delete n.pan; }
+  mixChanged();
 }
+
+/** M and S buttons: toggle this node, clear the flag everywhere, or leave it on this node only. */
+function flagNode(id, key, mode) {
+  const n = nodeById(id);
+  if (n?.type !== 'audio') return;
+  const was = !!n[key];
+  if (mode !== 'toggle') for (const o of graph.nodes) delete o[key];
+  if (mode === 'only' || (mode === 'toggle' && !was)) n[key] = true;
+  else delete n[key];
+  mixChanged();
+}
+
+function mixChanged() {
+  paintMix();
+  mixer.render();
+  scheduleSave();
+  kick();
+}
+
+function setMasterMix(patch) {
+  if ('volume' in patch) masterMix.volume = volumeOf(patch);
+  if ('pan' in patch) masterMix.pan = panOf(patch);
+  if ('mute' in patch) masterMix.mute = !!patch.mute;
+  engine.setMaster(masterMix);
+  localStorage.setItem(MASTER_KEY, JSON.stringify(masterMix));
+  mixer.render();
+  kick();
+}
+
+const mixer = createMixer({
+  root: $('#mixer'),
+  getLevels: (id) => (audioCtx ? engine.levels(id) : null),
+  getStrips() {
+    const solo = anySolo();
+    const list = [{
+      id: 'master', name: 'MASTER', title: 'Everything you hear passes through this strip', master: true,
+      state: () => ({ ...masterMix, solo: false, silenced: masterMix.mute }),
+      set: setMasterMix,
+      flag: () => setMasterMix({ mute: !masterMix.mute }),
+    }];
+    for (const n of graph.nodes) {
+      if (n.type !== 'audio' || !multi.has(n.id)) continue;
+      list.push({
+        id: n.id, name: nodeName(n), title: n.end == null ? n.asset : `${n.asset}  ${fmt(n.start)} – ${fmt(n.end)}`,
+        state: () => ({ volume: volumeOf(n), pan: panOf(n), mute: !!n.mute, solo: !!n.solo, silenced: !isAudible(n, solo) }),
+        set: (patch) => setNodeMix(n.id, patch),
+        flag: (key, mode) => flagNode(n.id, key, mode),
+      });
+    }
+    return list;
+  },
+});
 
 // --- baking: write a node's piece out as its own audio file
 // A baked node is linked to its file (graph.baked). When the node later changes
@@ -1694,7 +1771,7 @@ function pieceBuffer(node) {
   return buffer ? { buffer, base: 0 } : null;
 }
 
-const spectrum = createSpectrumEditor({ getCtx: ctx, getOutputGain: () => masterVolume });
+const spectrum = createSpectrumEditor({ getCtx: ctx, getOutput: () => engine.output() });
 
 $('#w-spectrum').addEventListener('click', async () => {
   const n = selNode();
@@ -1741,9 +1818,9 @@ function toggleAudition() {
   const src = c.createBufferSource();
   src.buffer = piece.buffer;
   const gain = c.createGain();
-  gain.gain.value = volumeOf(n) * masterVolume;
+  gain.gain.value = volumeOf(n);
   src.connect(gain);
-  gain.connect(c.destination);
+  gain.connect(engine.output()); // through the master strip, so its fader and meters apply
   const mine = (audition = { src, t0: c.currentTime + 0.02, offset: from });
   src.start(mine.t0, from - piece.base, n.end - from);
   src.onended = () => { if (audition === mine) { audition = null; syncAudition(); kick(); } };
@@ -1867,7 +1944,8 @@ function kick() {
     updateLive();
     if (selNode()?.type === 'audio') drawWave();
     const running = !engine.stats().paused && (engine.active() || (audioCtx && engine.flashes().length));
-    if (running || audition) kick();
+    const metering = mixer.draw(); // meters keep falling for a moment after the sound stops
+    if (running || audition || metering) kick();
   });
 }
 
