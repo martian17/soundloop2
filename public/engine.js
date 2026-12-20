@@ -9,6 +9,9 @@ const MAX_HOPS = 64;      // consecutive zero-length steps before a path is cut 
 const MAX_EVENTS = 4096;  // pending "fronts" cap, protects against exponential fan-out
 const MIN_DURATION = 0.0005;
 
+/** A node's volume as a gain factor (1 = unchanged). */
+export const volumeOf = (node) => (Number.isFinite(node?.volume) ? Math.min(4, Math.max(0, node.volume)) : 1);
+
 const errText = (e) => (e instanceof Error ? `${e.name !== 'Error' ? `${e.name}: ` : ''}${e.message}` : String(e));
 
 function show(value) {
@@ -60,11 +63,12 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
   let paused = false;
   let pausedAt = 0;          // audio-clock time at which playback was frozen
   let events = [];           // { time, node, from, hops, parent, at } — only lives within one tick
-  const voices = new Set();  // { node, t0, t1, dur, offset, buffer, src, continued, parent }
+  const voices = new Set();  // { node, t0, t1, dur, offset, buffer, vol, src, gain, continued, parent }
   let flashes = [];          // { node, port, time } — branch decisions, for the UI
   const rt = new Map();      // node id -> runtime state
   let timer = null;
   let master = null;
+  let masterVolume = 1;
   let warning = null;
 
   /** Playback clock: the audio clock, frozen while paused. */
@@ -93,7 +97,8 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
     if (!v.src) return;
     try { v.src.stop(); } catch { /* never started */ }
     v.src.disconnect();
-    v.src = null;
+    v.gain.disconnect();
+    v.src = v.gain = null;
   }
 
   /** (Re)create the audio source of a voice so it sounds from wherever the clock is now. */
@@ -104,8 +109,12 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
     const t = ctx.currentTime;
     if (v.t1 - Math.max(t, v.t0) <= 0) return;
     const src = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    gain.gain.value = v.vol;
+    gain.connect(master);
     src.buffer = v.buffer;
-    src.connect(master);
+    src.connect(gain);
+    v.gain = gain;
     if (v.t0 >= t) src.start(v.t0, v.offset, v.dur); // exact length, so consecutive pieces join seamlessly
     else src.start(t, v.offset + (t - v.t0), v.t1 - t);
     v.src = src;
@@ -211,7 +220,7 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
       if (!(dur > MIN_DURATION)) return follow(node.id, 'out', ev.time, ev.hops + 1, ev.parent);
       if (voices.size >= MAX_VOICES) { warning = `Voice limit (${MAX_VOICES}) reached — extra paths were dropped`; return; }
       const t = Math.max(ev.time, now());
-      const voice = { node: node.id, t0: t, t1: t + dur, dur, offset: start, buffer: buf, src: null, continued: false, parent: ev.parent ?? null };
+      const voice = { node: node.id, t0: t, t1: t + dur, dur, offset: start, buffer: buf, vol: volumeOf(node), gain: null, src: null, continued: false, parent: ev.parent ?? null };
       voices.add(voice);
       arm(voice);
       return;
@@ -266,7 +275,7 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
     play(nodeId, at = null) {
       const ctx = getCtx();
       ctx.resume?.();
-      if (!master) { master = ctx.createGain(); master.connect(ctx.destination); }
+      if (!master) { master = ctx.createGain(); master.gain.value = masterVolume; master.connect(ctx.destination); }
       if (!initialized) {
         initialized = true;
         for (const n of getGraph().nodes) if (n.type === 'script' && n.mode === 'class') instantiate(n);
@@ -347,6 +356,20 @@ export function createEngine({ getCtx, getGraph, getBuffer, onChange = () => {} 
       for (const v of [...voices]) if (v.node === nodeId && voices.has(v)) kill(v);
       rt.delete(nodeId);
       if (!voices.size) { paused = false; stopTimer(); }
+    },
+
+    /** A node's volume changed: apply it to the fronts already sounding on it. */
+    setVolume(nodeId, value) {
+      for (const v of voices) {
+        if (v.node !== nodeId) continue;
+        v.vol = value;
+        if (v.gain) v.gain.gain.value = value;
+      }
+    },
+
+    setMaster(value) {
+      masterVolume = value;
+      if (master) master.gain.value = value;
     },
 
     clearError(nodeId) {

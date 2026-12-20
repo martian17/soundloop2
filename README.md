@@ -8,7 +8,8 @@ npm link && soundloop ~/music/stems  # optional: install the `soundloop` command
 ```
 
 Options: `--port N` (default 4747), `--no-open` (don't open the browser).
-The graph autosaves to `.soundloop.json` inside the folder you opened.
+The graph autosaves to `.soundloop.json` inside the folder you opened; baked audio goes to
+`soundloop-generated/` in the same folder.
 
 ## Using it
 
@@ -25,6 +26,11 @@ The graph autosaves to `.soundloop.json` inside the folder you opened.
 - **Select, copy, paste**: Shift+click adds nodes to the selection (they drag and delete
   together; Ctrl+A selects all). Ctrl+C / Ctrl+X / Ctrl+V copy, cut and paste; lines
   between the copied nodes come along. Pasted nodes appear under the pointer.
+- **Volume**: the *Vol* slider sets the selected node's volume (0–200%); the slider in the
+  top bar is the master volume.
+- **Bake**: *Bake* writes the selected audio node(s) to `soundloop-generated/<file>.<id>.wav`
+  inside the folder you opened (16-bit WAV, volume applied). A baked node stays linked to
+  its file: change the node and the file is rewritten shortly after.
 - **Undo / redo**: Ctrl+Z / Ctrl+Shift+Z.
 - **Play**: ▶ on any node starts a playing front there; ■ on a playing node removes its
   front. **Pause** freezes every front, **Reset** stops everything and resets counters

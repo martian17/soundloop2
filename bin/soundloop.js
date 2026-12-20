@@ -13,6 +13,9 @@ const STATIC = {
 };
 const PUBLIC = path.join(__dirname, '..', 'public');
 const PROJECT_FILE = '.soundloop.json';
+const GENERATED_DIR = 'soundloop-generated'; // baked audio written by the app; not listed as assets
+const GENERATED_TYPES = { '.wav': 'audio/wav', '.json': 'application/json' };
+const MAX_GENERATED_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_PROJECT_BYTES = 5 * 1024 * 1024;
 
 function usage(code) {
@@ -22,7 +25,8 @@ function usage(code) {
   --port, -p  port to listen on (default: 4747, next free one if taken)
   --no-open   do not open the browser
 
-The graph is saved to <directory>/${PROJECT_FILE}.`);
+The graph is saved to <directory>/${PROJECT_FILE}; baked audio goes to
+<directory>/${GENERATED_DIR}/.`);
   process.exit(code);
 }
 
@@ -50,7 +54,7 @@ function listAssets(root) {
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
-      if (e.name.startsWith('.') || e.name === 'node_modules') continue;
+      if (e.name.startsWith('.') || e.name === 'node_modules' || e.name === GENERATED_DIR) continue;
       const full = path.join(dir, e.name);
       if (e.isDirectory()) {
         if (depth < 4) walk(full, depth + 1);
@@ -112,7 +116,47 @@ function createServer(root) {
     const read = req.method === 'GET' || req.method === 'HEAD';
 
     if (pathname === '/api/info' && read) {
-      return json(res, { dir: root, assets: listAssets(root) });
+      return json(res, { dir: root, assets: listAssets(root), generatedDir: GENERATED_DIR });
+    }
+
+    // Files the app generates (baked audio): a flat folder, plain file names only.
+    if (pathname.startsWith('/api/generated/') || pathname.startsWith('/generated/')) {
+      const name = pathname.slice(pathname.indexOf('generated/') + 'generated/'.length);
+      const type = GENERATED_TYPES[path.extname(name).toLowerCase()];
+      if (!type || !name || name.startsWith('.') || /[\\/\0]/.test(name)) return send(res, 400, 'Bad file name');
+      const dir = path.join(root, GENERATED_DIR);
+      const file = path.join(dir, name);
+      if (read) return sendFile(req, res, file, type);
+      if (req.method !== 'PUT' || !pathname.startsWith('/api/')) return send(res, 405, 'Method not allowed');
+      if (!(req.headers['content-type'] || '').startsWith(type)) return send(res, 415, `Expected ${type}`);
+      const tmp = `${file}.tmp`;
+      let out, size = 0, failed = false;
+      const fail = (status, message) => {
+        if (failed) return;
+        failed = true;
+        if (out) out.destroy();
+        fs.rm(tmp, { force: true }, () => {});
+        send(res, status, message);
+        req.resume();
+      };
+      try { fs.mkdirSync(dir, { recursive: true }); out = fs.createWriteStream(tmp); }
+      catch (e) { return fail(500, `Could not write: ${e.message}`); }
+      out.on('error', (e) => fail(500, `Could not write: ${e.message}`));
+      req.on('data', (c) => {
+        size += c.length;
+        if (size > MAX_GENERATED_BYTES) fail(413, 'File too large');
+        else if (!failed) out.write(c);
+      });
+      req.on('error', () => fail(400, 'Upload interrupted'));
+      req.on('end', () => {
+        if (failed) return;
+        out.end(() => {
+          if (failed) return;
+          try { fs.renameSync(tmp, file); json(res, { ok: true, file: `${GENERATED_DIR}/${name}` }); }
+          catch (e) { fail(500, `Could not write: ${e.message}`); }
+        });
+      });
+      return;
     }
 
     if (pathname === '/api/project') {

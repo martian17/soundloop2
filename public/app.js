@@ -1,4 +1,4 @@
-import { createEngine, compileScript, nodeName } from './engine.js';
+import { createEngine, compileScript, nodeName, volumeOf } from './engine.js';
 
 // ---------------------------------------------------------------- helpers
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -65,7 +65,11 @@ const make = {
   script: () => ({ type: 'script', mode: 'function', fn: DEFAULT_FN, cls: DEFAULT_CLS, outs: [uid(), uid()] }),
 };
 
-let graph = { nodes: [], edges: [], view: { x: 60, y: 60, k: 1 } };
+// `baked` maps node id -> { file, sig } for nodes that were baked out to an audio file.
+// It is kept apart from nodes/edges so that undo never un-links a file that exists on disk.
+let graph = { nodes: [], edges: [], view: { x: 60, y: 60, k: 1 }, baked: {} };
+let generatedDir = 'soundloop-generated';
+let masterVolume = 1;
 let selected = null; // primary selection, shown in the bottom panel: { kind: 'node' | 'edge', id }
 const multi = new Set(); // ids of every selected node (Shift+click adds); includes the primary one
 const waveMemory = new Map(); // node id -> waveform view + cursor, so reselecting a node restores them
@@ -154,14 +158,22 @@ function scheduleSave() {
   recordHistory();
   clearTimeout(saveTimer);
   saveTimer = setTimeout(save, 400);
+  scheduleSync();
 }
+/** What goes into .soundloop.json. */
+function projectFile() {
+  const live = new Set(graph.nodes.map((n) => n.id));
+  const baked = Object.fromEntries(Object.entries(graph.baked).filter(([id]) => live.has(id)));
+  return { version: 1, nodes: graph.nodes, edges: graph.edges, view: graph.view, baked };
+}
+
 async function save() {
   const el = $('#save');
   try {
     const res = await fetch('/api/project', {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ version: 1, ...graph }, null, 1),
+      body: JSON.stringify(projectFile(), null, 1),
     });
     if (!res.ok) throw new Error(await res.text());
     el.textContent = 'saved';
@@ -174,7 +186,7 @@ async function save() {
 }
 
 function sanitize(p) {
-  const g = { nodes: [], edges: [], view: { x: 60, y: 60, k: 1 } };
+  const g = { nodes: [], edges: [], view: { x: 60, y: 60, k: 1 }, baked: {} };
   if (!p || typeof p !== 'object') return g;
   for (const raw of Array.isArray(p.nodes) ? p.nodes : []) {
     if (!raw || typeof raw.id !== 'string' || !make[raw.type]) continue;
@@ -193,6 +205,7 @@ function sanitize(p) {
     if (n.type === 'audio') {
       n.start = Math.max(0, Number(raw.start) || 0);
       n.end = Number.isFinite(raw.end) ? raw.end : null;
+      if (raw.volume != null) n.volume = volumeOf(raw);
     }
     g.nodes.push(n);
   }
@@ -202,6 +215,9 @@ function sanitize(p) {
       g.edges.push({ id: typeof e.id === 'string' ? e.id : uid(), from: e.from, port: e.port, to: e.to });
     }
   }
+  for (const [id, b] of Object.entries(p.baked && typeof p.baked === 'object' ? p.baked : {})) {
+    if (ids.has(id) && b && typeof b.file === 'string' && typeof b.sig === 'string') g.baked[id] = { file: b.file, sig: b.sig };
+  }
   const v = p.view || {};
   if ([v.x, v.y, v.k].every(Number.isFinite)) g.view = { x: v.x, y: v.y, k: clamp(v.k, 0.25, 2) };
   return g;
@@ -210,24 +226,37 @@ function sanitize(p) {
 // ---------------------------------------------------------------- assets
 const BLOCK = 256;
 
+/** Block-wise min/max of every channel (`ch`), plus the envelope over all of them (`mins`/`maxs`). */
 function buildPeaks(buffer) {
   const n = Math.ceil(buffer.length / BLOCK);
   const mins = new Float32Array(n).fill(1);
   const maxs = new Float32Array(n).fill(-1);
+  const ch = [];
   for (let c = 0; c < buffer.numberOfChannels; c++) {
     const d = buffer.getChannelData(c);
+    const cmin = new Float32Array(n), cmax = new Float32Array(n);
     for (let b = 0; b < n; b++) {
-      let lo = mins[b], hi = maxs[b];
+      let lo = 1, hi = -1;
       for (let i = b * BLOCK, end = Math.min(d.length, i + BLOCK); i < end; i++) {
         const v = d[i];
         if (v < lo) lo = v;
         if (v > hi) hi = v;
       }
-      mins[b] = lo;
-      maxs[b] = hi;
+      cmin[b] = lo;
+      cmax[b] = hi;
+      if (lo < mins[b]) mins[b] = lo;
+      if (hi > maxs[b]) maxs[b] = hi;
     }
+    ch.push({ mins: cmin, maxs: cmax });
   }
-  return { mins, maxs };
+  return { mins, maxs, ch };
+}
+
+/** Short lane labels in the usual WAV channel order. */
+function channelNames(count) {
+  const known = { 1: [''], 2: ['L', 'R'], 3: ['L', 'R', 'C'], 4: ['L', 'R', 'Ls', 'Rs'], 5: ['L', 'R', 'C', 'Ls', 'Rs'],
+    6: ['L', 'R', 'C', 'LFE', 'Ls', 'Rs'], 8: ['L', 'R', 'C', 'LFE', 'Lb', 'Rb', 'Ls', 'Rs'] };
+  return known[count] ?? Array.from({ length: count }, (_, i) => `ch ${i + 1}`);
 }
 
 function loadAsset(path) {
@@ -285,20 +314,20 @@ function renderAssets() {
   }))));
 }
 
-/** min/max over a sample range, across channels. */
-function peakRange(a, s0, s1) {
+/** min/max over a sample range: of one channel, or across all of them when ch < 0. */
+function peakRange(a, s0, s1, ch = -1) {
   const len = a.buffer.length;
   s0 = clamp(Math.floor(s0), 0, len - 1);
   s1 = clamp(Math.ceil(s1), s0 + 1, len);
   let lo = 1, hi = -1;
   if (s1 - s0 >= BLOCK * 2) {
-    const { mins, maxs } = a.peaks;
+    const { mins, maxs } = ch < 0 ? a.peaks : a.peaks.ch[ch];
     for (let b = Math.floor(s0 / BLOCK), end = Math.ceil(s1 / BLOCK); b < end; b++) {
       if (mins[b] < lo) lo = mins[b];
       if (maxs[b] > hi) hi = maxs[b];
     }
   } else {
-    for (const d of a.chans) {
+    for (const d of ch < 0 ? a.chans : [a.chans[ch]]) {
       for (let i = s0; i < s1; i++) {
         const v = d[i];
         if (v < lo) lo = v;
@@ -309,17 +338,20 @@ function peakRange(a, s0, s1) {
   return lo <= hi ? [lo, hi] : [0, 0];
 }
 
-/** Draws a waveform; with `lit` = [from, to] only that time range gets `color`, the rest `dim`. */
-function paintWave(g, a, t0, t1, x, y, w, hgt, color, lit = null, dim = color) {
+/**
+ * Draws a waveform; with `lit` = [from, to] only that time range gets `color`, the rest `dim`.
+ * `ch` picks one channel (-1: all together), `gain` scales the drawn amplitude.
+ */
+function paintWave(g, a, t0, t1, x, y, w, hgt, color, lit = null, dim = color, ch = -1, gain = 1) {
   const sr = a.buffer.sampleRate;
   const mid = y + hgt / 2, amp = (hgt / 2) * 0.94;
   const spp = ((t1 - t0) * sr) / w;
   for (let i = 0; i < w; i++) {
     const tc = t0 + ((i + 0.5) * spp) / sr;
     g.fillStyle = !lit || (tc >= lit[0] && tc < lit[1]) ? color : dim;
-    const [lo, hi] = peakRange(a, t0 * sr + i * spp, t0 * sr + (i + 1) * spp);
-    const top = mid - hi * amp;
-    g.fillRect(x + i, top, 1, Math.max(1, mid - lo * amp - top));
+    const [lo, hi] = peakRange(a, t0 * sr + i * spp, t0 * sr + (i + 1) * spp, ch);
+    const top = mid - Math.min(1, hi * gain) * amp;
+    g.fillRect(x + i, top, 1, Math.max(1, mid - Math.max(-1, lo * gain) * amp - top));
   }
 }
 
@@ -429,7 +461,7 @@ function drawThumb(n, el) {
   if (a?.state !== 'ready' || n.end == null) return;
   const cv = el.querySelector('canvas');
   const w = cv.clientWidth || 178, hgt = cv.clientHeight || 40;
-  paintWave(sizeCanvas(cv, w, hgt), a, n.start, n.end, 0, 0, w, hgt, css('--audio'));
+  paintWave(sizeCanvas(cv, w, hgt), a, n.start, n.end, 0, 0, w, hgt, css('--audio'), null, undefined, -1, volumeOf(n));
 }
 
 function renderNodes() {
@@ -909,7 +941,8 @@ function renderDetail() {
     $('#w-name').textContent = nodeName(n);
     $('#w-range').textContent = ready ? rangeText(n) : '';
     $('#w-msg').textContent = ready ? '' : !a ? `File not found: ${n.asset}` : a.state === 'error' ? `Could not decode this file: ${a.error}` : 'Decoding…';
-    for (const id of ['#w-cursor', '#w-prev', '#w-next', '#w-seek', '#w-audition', '#w-zin', '#w-zout', '#w-fit']) $(id).disabled = !ready;
+    for (const id of ['#w-cursor', '#w-prev', '#w-next', '#w-seek', '#w-audition', '#w-vol', '#w-bake', '#w-zin', '#w-zout', '#w-fit']) $(id).disabled = !ready;
+    syncVolume(n);
     syncTarget(true);
     drawWave();
   } else {
@@ -1132,7 +1165,14 @@ function drawWave() {
   g.fillStyle = css('--line');
   g.fillRect(0, RULER, W, 1);
 
-  paintWave(g, a, t0, t1, 0, RULER + 2, W, H - RULER - 4, css('--audio'), [n.start, n.end], '#2b4257');
+  // one lane per channel
+  const lanes = a.buffer.numberOfChannels, laneTop = RULER + 2, laneH = (H - RULER - 4) / lanes;
+  const names = channelNames(lanes);
+  for (let c = 0; c < lanes; c++) {
+    const y = laneTop + c * laneH;
+    paintWave(g, a, t0, t1, 0, y, W, laneH, css('--audio'), [n.start, n.end], '#2b4257', c, volumeOf(n));
+    if (c) { g.fillStyle = css('--line'); g.fillRect(0, Math.round(y), W, 1); }
+  }
 
   g.fillStyle = 'rgba(0, 0, 0, 0.45)'; // shade what lies outside the piece
   g.fillRect(0, RULER + 1, xs, H - RULER - 1);
@@ -1150,6 +1190,9 @@ function drawWave() {
     g.fillStyle = '#d0d0d0';
     g.beginPath(); g.moveTo(x - 7, H); g.lineTo(x + 7, H); g.lineTo(x, H - MARKER + 2); g.fill();
   }
+
+  g.fillStyle = 'rgba(255, 255, 255, 0.6)';
+  for (let c = 0; c < lanes; c++) if (names[c]) g.fillText(names[c], 14, laneTop + c * laneH + 10);
 
   // start / end handles of this piece
   for (const which of ['start', 'end']) {
@@ -1350,6 +1393,153 @@ function drawWave() {
   });
 }
 
+// --- volume
+function syncVolume(n) {
+  const pct = Math.round(volumeOf(n) * 100);
+  $('#w-vol').value = String(pct);
+  $('#w-volv').textContent = `${pct}%`;
+}
+
+{
+  const setVolume = (pct) => {
+    const n = selNode();
+    if (n?.type !== 'audio') return;
+    if (pct === 100) delete n.volume; else n.volume = pct / 100;
+    engine.setVolume(n.id, volumeOf(n));
+    syncVolume(n);
+    refreshAudioNode(n);
+    drawWave();
+    scheduleSave();
+  };
+  $('#w-vol').addEventListener('input', (e) => setVolume(Number(e.target.value)));
+  $('#w-vol').addEventListener('dblclick', () => setVolume(100));
+
+  const master = $('#master');
+  const stored = Number(localStorage.getItem('soundloop.master'));
+  if (Number.isFinite(stored) && stored > 0 && stored <= 100 && localStorage.getItem('soundloop.master') != null) master.value = String(stored);
+  const applyMaster = () => {
+    masterVolume = Number(master.value) / 100;
+    engine.setMaster(masterVolume);
+    master.title = `Master volume ${master.value}%`;
+  };
+  master.addEventListener('input', () => { applyMaster(); localStorage.setItem('soundloop.master', master.value); });
+  applyMaster();
+}
+
+// --- baking: write a node's piece out as its own audio file
+// A baked node is linked to its file (graph.baked). When the node later changes
+// (resized, volume), the file is out of date and gets re-baked in the background.
+const bakeJobs = new Map(); // node id -> 'baking' | { error, sig }
+
+/** Everything the baked file depends on; a different signature means the file is stale. */
+function bakeSig(n) {
+  return [n.asset, n.start, n.end, volumeOf(n)].join('|');
+}
+
+function bakeFileName(n) {
+  const base = n.asset.split('/').pop().replace(/\.[^.]+$/, '').replace(/[\\/\0]/g, '_');
+  return `${base}.${n.id}.wav`;
+}
+
+/** The audio of a node's piece, one Float32Array per channel, before volume is applied. */
+async function renderPiece(n) {
+  const a = readyAsset(n);
+  const sr = a.buffer.sampleRate;
+  const from = Math.round(n.start * sr), to = Math.round(n.end * sr);
+  return { sampleRate: sr, channels: a.chans.map((d) => d.subarray(from, to)) };
+}
+
+/** 16-bit PCM WAV. */
+function encodeWav(channels, sampleRate, gain = 1) {
+  const count = channels.length, frames = channels[0]?.length ?? 0;
+  const bytes = frames * count * 2;
+  const view = new DataView(new ArrayBuffer(44 + bytes));
+  const text = (at, str) => { for (let i = 0; i < str.length; i++) view.setUint8(at + i, str.charCodeAt(i)); };
+  text(0, 'RIFF'); view.setUint32(4, 36 + bytes, true); text(8, 'WAVE');
+  text(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, count, true);
+  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * count * 2, true);
+  view.setUint16(32, count * 2, true); view.setUint16(34, 16, true);
+  text(36, 'data'); view.setUint32(40, bytes, true);
+  const out = new Int16Array(view.buffer, 44, frames * count);
+  for (let c = 0; c < count; c++) {
+    const d = channels[c];
+    for (let i = 0, o = c; i < frames; i++, o += count) {
+      const v = d[i] * gain;
+      out[o] = v >= 1 ? 32767 : v <= -1 ? -32768 : Math.round(v * 32767);
+    }
+  }
+  return view.buffer;
+}
+
+async function bakeNode(id) {
+  const n = nodeById(id);
+  if (!readyAsset(n) || bakeJobs.get(id) === 'baking') return;
+  const sig = bakeSig(n);
+  bakeJobs.set(id, 'baking');
+  kick();
+  try {
+    const piece = await renderPiece(n);
+    const name = bakeFileName(n);
+    const res = await fetch('/api/generated/' + encodeURIComponent(name), {
+      method: 'PUT',
+      headers: { 'content-type': 'audio/wav' },
+      body: encodeWav(piece.channels, piece.sampleRate, volumeOf(n)),
+    });
+    if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+    bakeJobs.delete(id);
+    if (nodeById(id)) {
+      graph.baked[id] = { file: `${generatedDir}/${name}`, sig };
+      scheduleSave();
+    }
+  } catch (e) {
+    bakeJobs.set(id, { error: e?.message || String(e), sig });
+  }
+  kick();
+}
+
+/** 'none' | 'baking' | 'fresh' | 'stale' | 'error' */
+function bakeStatus(n) {
+  const job = bakeJobs.get(n.id);
+  if (job === 'baking') return 'baking';
+  if (job?.error && job.sig === bakeSig(n)) return 'error';
+  const b = graph.baked[n.id];
+  return !b ? 'none' : b.sig === bakeSig(n) ? 'fresh' : 'stale';
+}
+
+// Lazy re-bake: a little after the last change, refresh the files of baked nodes that changed.
+let syncTimer = null;
+let syncing = false;
+function scheduleSync() {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncBakes, 1500);
+}
+async function syncBakes() {
+  if (syncing) return scheduleSync();
+  syncing = true;
+  try {
+    for (const n of [...graph.nodes]) {
+      if (n.type === 'audio' && nodeById(n.id) && bakeStatus(n) === 'stale') await bakeNode(n.id);
+    }
+  } finally { syncing = false; }
+}
+
+$('#w-bake').addEventListener('click', async () => {
+  // bake every selected audio node, not just the one shown
+  const ids = graph.nodes.filter((n) => n.type === 'audio' && multi.has(n.id)).map((n) => n.id);
+  for (const id of ids) await bakeNode(id);
+});
+
+function syncBakeLabel() {
+  const n = selNode();
+  const el = $('#w-baked');
+  if (n?.type !== 'audio') return;
+  const status = bakeStatus(n);
+  const file = graph.baked[n.id]?.file;
+  const text = { none: '', baking: 'baking…', fresh: `baked → ${file}`, stale: 'baked file out of date · updating…', error: `bake failed: ${bakeJobs.get(n.id)?.error}` }[status];
+  if (el.textContent !== text) { el.textContent = text; el.title = text; }
+  el.className = status === 'error' ? 'bad' : 'dim';
+}
+
 // --- audition: listen to the selected piece without touching graph playback state
 function stopAudition() {
   if (!audition) return;
@@ -1374,7 +1564,10 @@ function toggleAudition() {
   if (!(n.end - from > 0)) return;
   const src = c.createBufferSource();
   src.buffer = a.buffer;
-  src.connect(c.destination);
+  const gain = c.createGain();
+  gain.gain.value = volumeOf(n) * masterVolume;
+  src.connect(gain);
+  gain.connect(c.destination);
   const mine = (audition = { src, t0: c.currentTime + 0.02, offset: from });
   src.start(mine.t0, from, n.end - from);
   src.onended = () => { if (audition === mine) { audition = null; syncAudition(); kick(); } };
@@ -1456,6 +1649,8 @@ function updateLive() {
   }
   if (layoutChanged) renderEdges();
 
+  syncBakeLabel();
+
   const s = engine.stats();
   const status = $('#status');
   const fronts = `${s.fronts} front${s.fronts === 1 ? '' : 's'}`;
@@ -1507,6 +1702,7 @@ async function boot() {
     $('#dir').textContent = info.dir;
     document.title = `soundloop — ${info.dir.split(/[\\/]/).pop()}`;
     for (const a of info.assets) assets.set(a.path, { ...a, state: 'idle' });
+    if (info.generatedDir) generatedDir = info.generatedDir;
   } catch (e) {
     $('#dir').textContent = `Could not reach the soundloop server: ${e.message}`;
   }

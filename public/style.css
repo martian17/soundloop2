@@ -267,8 +267,9 @@ path.temp { fill: none; stroke: var(--text); stroke-width: 2; stroke-dasharray: 
 
 .bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 7px 12px;
   border-bottom: 1px solid var(--line);
   white-space: nowrap;
@@ -277,6 +278,11 @@ path.temp { fill: none; stroke: var(--text); stroke-width: 2; stroke-dasharray: 
 .bar strong { flex-shrink: 1; min-width: 3em; overflow: hidden; text-overflow: ellipsis; }
 .bar .spacer { flex-shrink: 1; }
 #w-range, #s-hint { flex-shrink: 20; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#w-baked { flex-shrink: 30; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+#w-baked.bad { color: var(--error); }
+#w-volv { min-width: 3.2em; font-family: var(--mono); font-size: 12px; }
+input.vol { width: 90px; padding: 0; accent-color: var(--audio); cursor: pointer; }
+input.vol:focus { outline: none; }
 .bar .sep { width: 1px; height: 18px; background: var(--line); margin: 0 2px; }
 #w-range { font-family: var(--mono); font-size: 12px; }
 #w-cursor { font-family: var(--mono); }

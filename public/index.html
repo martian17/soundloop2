@@ -15,6 +15,7 @@
     <span id="warning"></span>
     <span id="status" class="dim">Idle</span>
     <span id="save" class="dim"></span>
+    <input id="master" class="vol" type="range" min="0" max="100" step="1" value="100" title="Master volume">
     <button id="undo" title="Undo (Ctrl+Z)" disabled>↶</button>
     <button id="redo" title="Redo (Ctrl+Shift+Z)" disabled>↷</button>
     <button id="pause" title="Pause or resume every playing front" disabled>⏸ Pause</button>
@@ -59,6 +60,7 @@
       <div class="bar">
         <strong id="w-name"></strong>
         <span id="w-range" class="dim"></span>
+        <span id="w-baked" class="dim"></span>
         <span class="spacer"></span>
         <label for="w-cursor" id="w-target">Split at</label>
         <button id="w-prev" class="nudge" title="Nudge earlier by 1 ms (Shift: 10 ms, Ctrl: one sample). Key: ←">‹</button>
@@ -67,6 +69,11 @@
         <button id="w-split" disabled>✂ Split</button>
         <button id="w-seek" title="Move this node's playing front to the marked position, or start one there. Clicking the time ruler does the same.">⏵ Play from here</button>
         <button id="w-audition" title="Preview from the marked position without affecting graph playback (Space)">▶ Listen</button>
+        <span class="sep"></span>
+        <label for="w-vol">Vol</label>
+        <input id="w-vol" class="vol" type="range" min="0" max="200" step="1" value="100" title="Volume of this node (double-click to reset to 100%)">
+        <span id="w-volv" class="dim">100%</span>
+        <button id="w-bake" title="Write the selected node(s) out as WAV files in the soundloop-generated folder. A baked node's file is refreshed automatically when the node changes.">⤓ Bake</button>
         <span class="sep"></span>
         <button id="w-zout" title="Zoom out">−</button>
         <button id="w-zin" title="Zoom in">+</button>
