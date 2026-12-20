@@ -93,6 +93,7 @@ const make = {
 // It is kept apart from nodes/edges so that undo never un-links a file that exists on disk.
 let graph = { nodes: [], edges: [], view: { x: 60, y: 60, k: 1 }, baked: {} };
 let generatedDir = 'soundloop-generated';
+let serverOutdated = false; // the server process predates this page: no baking, no mask files
 let masterVolume = 1;
 let selected = null; // primary selection, shown in the bottom panel: { kind: 'node' | 'edge', id }
 const multi = new Set(); // ids of every selected node (Shift+click adds); includes the primary one
@@ -216,9 +217,18 @@ async function saveMasks() {
       headers: { 'content-type': 'application/json' },
       body,
     });
-    if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+    if (!res.ok) throw new Error(generatedError(res.status, await res.text()));
     maskWritten.set(n.id, body);
   }
+}
+
+/** A server started before generated files existed answers 404/405 here. */
+function generatedError(status, text) {
+  if (status === 404 || status === 405) {
+    serverOutdated = true;
+    return 'the running soundloop server is older than this page and cannot store generated files — restart it';
+  }
+  return text || `HTTP ${status}`;
 }
 
 /** Read the strokes of every node that links to a mask file. */
@@ -236,20 +246,22 @@ async function loadMasks() {
 
 async function save() {
   const el = $('#save');
+  const show = (text, tip, bad) => { el.textContent = text; el.title = tip; el.className = bad ? 'bad' : 'dim'; };
+  // A mask that cannot be written must not hold back the rest of the project.
+  let maskError = null;
+  try { await saveMasks(); } catch (e) { maskError = String(e.message || e); }
   try {
-    await saveMasks();
     const res = await fetch('/api/project', {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(projectFile(), null, 1),
     });
-    if (!res.ok) throw new Error(await res.text());
-    el.textContent = 'saved';
-    el.className = 'dim';
+    if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+    if (maskError) show('spectrum edits not saved', `The graph was saved, but a spectrum mask was not: ${maskError}`, true);
+    else show('saved', '', false);
   } catch (e) {
-    el.textContent = 'not saved';
-    el.title = String(e.message || e);
-    el.className = 'bad';
+    const why = e instanceof TypeError ? 'the soundloop server is not reachable — is it still running?' : String(e.message || e);
+    show('not saved', `Changes are only in this tab until saving works again: ${why}`, true);
   }
 }
 
@@ -1577,7 +1589,7 @@ async function bakeNode(id) {
       headers: { 'content-type': 'audio/wav' },
       body: encodeWav(piece.channels, piece.sampleRate, volumeOf(n)),
     });
-    if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+    if (!res.ok) throw new Error(generatedError(res.status, await res.text()));
     bakeJobs.delete(id);
     if (nodeById(id)) {
       graph.baked[id] = { file: `${generatedDir}/${name}`, sig };
@@ -1616,7 +1628,8 @@ async function syncBakes() {
       if (edited) await ensureProcessed(n).catch(() => {});
       const status = bakeStatus(n);
       // spectrum-edited nodes always have a baked file; others only once they were baked by hand
-      if (status === 'stale' || (status === 'none' && edited)) await bakeNode(id);
+      // (a bake that failed is tried again with the next change)
+      if (status === 'stale' || status === 'error' || (status === 'none' && edited)) await bakeNode(id);
     }
   } finally { syncing = false; }
 }
@@ -1826,7 +1839,8 @@ function updateLive() {
   pause.textContent = s.paused ? '▶ Resume' : '⏸ Pause';
   pause.classList.toggle('armed', s.paused);
   $('#app').classList.toggle('paused', s.paused);
-  $('#warning').textContent = s.warning ? `⚠ ${s.warning}` : '';
+  const warning = s.warning || (serverOutdated ? 'Restart soundloop: the running server is older than this page, so baked audio and spectrum edits cannot be saved' : null);
+  $('#warning').textContent = warning ? `⚠ ${warning}` : '';
   $('#reset').classList.toggle('armed', s.initialized);
   $('#undo').disabled = !history.undo.length;
   $('#redo').disabled = !history.redo.length;
@@ -1866,6 +1880,7 @@ async function boot() {
     document.title = `soundloop — ${info.dir.split(/[\\/]/).pop()}`;
     for (const a of info.assets) assets.set(a.path, { ...a, state: 'idle' });
     if (info.generatedDir) generatedDir = info.generatedDir;
+    else serverOutdated = true;
   } catch (e) {
     $('#dir').textContent = `Could not reach the soundloop server: ${e.message}`;
   }
