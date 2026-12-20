@@ -112,7 +112,7 @@ export function createMixer({ root, getStrips, getLevels }) {
 
     const barW = 11, zero = yOf(0), bottom = y0 + bh;
     [1, 14].forEach((x, c) => {
-      g.fillStyle = '#0b0b0b';
+      g.fillStyle = '#101010';
       g.fillRect(x, y0, barW, bh);
       const lv = m.shown[c];
       if (lv > METER_FLOOR) {
@@ -132,9 +132,9 @@ export function createMixer({ root, getStrips, getLevels }) {
     g.font = '8px system-ui, sans-serif';
     for (let db = METER_TOP; db > METER_FLOOR; db -= 6) {
       const y = Math.round(yOf(db));
-      g.fillStyle = db === 0 ? '#bdbdbd' : '#555';
+      g.fillStyle = db === 0 ? '#a8a8a8' : '#4c4c4c';
       g.fillRect(27, y, db === 0 ? 5 : 3, 1);
-      g.fillStyle = db === 0 ? '#e6e6e6' : '#8e8e8e';
+      g.fillStyle = db === 0 ? '#d8d8d8' : '#7f7f7f';
       g.fillText(db > 0 ? `+${db}` : String(db), w - 1, clamp(y + 0.5, y0 + 4, bottom - 4));
     }
   }
